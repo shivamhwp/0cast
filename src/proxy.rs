@@ -36,9 +36,9 @@ pub struct ProxyConfig {
     pub promote_prefetch: bool,
 }
 
-/// Chunked stream-through buffer for a single `.ts` segment.
-/// Writers push `Bytes` chunks as they arrive from CloudFront; readers stream them
-/// to the TV immediately without waiting for the full 2s segment to finish.
+/// Chunked download buffer for a single `.ts` segment.
+/// Writers push `Bytes` chunks as they arrive from CloudFront; `handle_segment` waits
+/// until the download is done and serves the whole segment with an exact Content-Length.
 struct SegmentBuffer {
     chunks: RwLock<Vec<Bytes>>,
     done: AtomicBool,
@@ -147,7 +147,7 @@ impl ProxyState {
                             Ok(_) => {}
                             Err(e) => {
                                 debug!("Segment {key} stream err: {e}");
-                                buf.finish(got_any);
+                                buf.finish(false);
                                 return;
                             }
                         }
@@ -456,6 +456,9 @@ async fn handle_segment(
     while !buf.done.load(Ordering::Acquire) && Instant::now() < deadline {
         let _ = tokio::time::timeout(Duration::from_millis(250), buf.notify.notified()).await;
     }
+    if !buf.done.load(Ordering::Acquire) {
+        return (StatusCode::GATEWAY_TIMEOUT, "Segment download timed out").into_response();
+    }
 
     if buf.failed.load(Ordering::Acquire) {
         return (StatusCode::BAD_GATEWAY, "Upstream segment failed").into_response();
@@ -510,10 +513,9 @@ async fn handle_local_file(State(state): State<Arc<ProxyState>>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
 
-    #[test]
-    fn rewrites_and_promotes_prefetch() {
-        let raw = r#"#EXTM3U
+    const RAW: &str = r#"#EXTM3U
 #EXT-X-VERSION:3
 #EXT-X-TARGETDURATION:6
 #EXT-X-MEDIA-SEQUENCE:100
@@ -527,7 +529,10 @@ https://cdn/102.ts
 https://cdn/103.ts
 #EXT-X-TWITCH-PREFETCH:https://cdn/104.ts
 "#;
-        let (pl, segs) = rewrite_playlist(raw, "http://192.168.0.15:8787", 2, 1, true).unwrap();
+
+    #[test]
+    fn rewrites_and_promotes_prefetch() {
+        let (pl, segs) = rewrite_playlist(RAW, "http://192.168.0.15:8787", 2, 1, true).unwrap();
         let text = String::from_utf8(pl.to_vec()).unwrap();
         assert!(text.contains("#EXT-X-TARGETDURATION:1"));
         assert!(text.contains("#EXT-X-MEDIA-SEQUENCE:102"));
@@ -535,5 +540,27 @@ https://cdn/103.ts
         assert!(text.contains("http://192.168.0.15:8787/seg/103.ts"));
         assert!(text.contains("http://192.168.0.15:8787/seg/104.ts"));
         assert_eq!(segs.len(), 3);
+    }
+
+    #[test]
+    fn play_defaults_keep_three_completed_segments() {
+        let cli = crate::Cli::parse_from(["0cast", "play", "somechannel", "--tv", "192.168.0.2"]);
+        let crate::Commands::Play {
+            window,
+            target_duration,
+            prefetch,
+            ..
+        } = cli.command
+        else {
+            panic!("expected play command");
+        };
+        let (pl, segs) =
+            rewrite_playlist(RAW, "http://lan:8787", window, target_duration, prefetch).unwrap();
+        let text = String::from_utf8(pl.to_vec()).unwrap();
+        assert!(text.contains("#EXT-X-TARGETDURATION:2"));
+        assert!(text.contains("#EXT-X-MEDIA-SEQUENCE:101"));
+        let keys: Vec<&str> = segs.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, ["101.ts", "102.ts", "103.ts"]);
+        assert!(!text.contains("104") && !segs.iter().any(|(_, u)| u.contains("104")));
     }
 }
