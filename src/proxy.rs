@@ -33,6 +33,7 @@ pub struct ProxyConfig {
     pub bind_addr: SocketAddr,
     pub public_base: String,
     pub window: usize,
+    pub target_duration: u64,
     pub promote_prefetch: bool,
 }
 
@@ -74,6 +75,7 @@ pub struct ProxyState {
     client: Client,
     public_base: String,
     window: usize,
+    target_duration: u64,
     promote_prefetch: bool,
     playlist: RwLock<Bytes>,
     segments: RwLock<HashMap<String, Arc<SegmentBuffer>>>,
@@ -175,7 +177,8 @@ pub async fn start_hls_proxy(
     let state = Arc::new(ProxyState {
         client: client.clone(),
         public_base: cfg.public_base.trim_end_matches('/').to_string(),
-        window: cfg.window.max(2),
+        window: cfg.window.max(1),
+        target_duration: cfg.target_duration.max(1),
         promote_prefetch: cfg.promote_prefetch,
         playlist: RwLock::new(Bytes::new()),
         segments: RwLock::new(HashMap::new()),
@@ -216,7 +219,8 @@ pub async fn start_file_server(
     let state = Arc::new(ProxyState {
         client,
         public_base: public_base.trim_end_matches('/').to_string(),
-        window: 3,
+        window: 2,
+        target_duration: 1,
         promote_prefetch: false,
         playlist: RwLock::new(Bytes::new()),
         segments: RwLock::new(HashMap::new()),
@@ -245,13 +249,36 @@ async fn spawn_http_server(bind_addr: SocketAddr, state: Arc<ProxyState>) -> Res
         .with_state(state);
 
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
-    info!("0cast HTTP engine listening on http://{bind_addr}");
+    info!("0cast HTTP engine listening on http://{bind_addr} (TCP_NODELAY)");
     tokio::spawn(async move {
-        if let Err(e) = axum::serve(listener, app).await {
+        if let Err(e) = axum::serve(NoDelayListener(listener), app).await {
             warn!("HTTP server exited: {e}");
         }
     });
     Ok(())
+}
+
+struct NoDelayListener(tokio::net::TcpListener);
+
+impl axum::serve::Listener for NoDelayListener {
+    type Io = tokio::net::TcpStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            match self.0.accept().await {
+                Ok((stream, addr)) => {
+                    let _ = stream.set_nodelay(true);
+                    return (stream, addr);
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+            }
+        }
+    }
+
+    fn local_addr(&self) -> tokio::io::Result<Self::Addr> {
+        self.0.local_addr()
+    }
 }
 
 async fn prefetcher_loop(state: Arc<ProxyState>, spec: SourceSpec, initial_url: String) {
@@ -289,6 +316,7 @@ async fn prefetcher_loop(state: Arc<ProxyState>, spec: SourceSpec, initial_url: 
                             &body,
                             &state.public_base,
                             state.window,
+                            state.target_duration,
                             state.promote_prefetch,
                         ) {
                             for (key, url) in segs {
@@ -308,7 +336,7 @@ async fn prefetcher_loop(state: Arc<ProxyState>, spec: SourceSpec, initial_url: 
             }
         }
 
-        tokio::time::sleep(Duration::from_millis(800)).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
     }
 }
 
@@ -316,6 +344,7 @@ fn rewrite_playlist(
     raw: &str,
     public_base: &str,
     window: usize,
+    target_duration: u64,
     promote_prefetch: bool,
 ) -> Option<(Bytes, Vec<(String, String)>)> {
     let lines: Vec<&str> = raw.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
@@ -362,10 +391,11 @@ fn rewrite_playlist(
     }
 
     let mut out = String::with_capacity(512);
-    out.push_str("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n");
-    out.push_str(&format!("#EXT-X-MEDIA-SEQUENCE:{new_seq}\n"));
+    out.push_str(&format!(
+        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:{target_duration}\n#EXT-X-MEDIA-SEQUENCE:{new_seq}\n"
+    ));
 
-    let mut to_fetch = Vec::with_capacity(kept.len());
+    let mut to_fetch = Vec::with_capacity(kept.len() + 1);
     for (idx, (disc, extinf, url)) in kept.into_iter().enumerate() {
         let seq = new_seq + idx as u64;
         let key = format!("{seq}.ts");
@@ -376,6 +406,14 @@ fn rewrite_playlist(
         out.push('\n');
         out.push_str(&format!("{public_base}/seg/{key}\n"));
         to_fetch.push((key, url));
+    }
+
+    // Pre-warm the next prefetch segment in RAM before it even enters the playlist
+    if promote_prefetch {
+        if let Some(next_pf) = prefetches.get(1) {
+            let next_seq = new_seq + to_fetch.len() as u64;
+            to_fetch.push((format!("{next_seq}.ts"), next_pf.clone()));
+        }
     }
 
     Some((Bytes::from(out), to_fetch))
@@ -482,9 +520,9 @@ https://cdn/102.ts
 https://cdn/103.ts
 #EXT-X-TWITCH-PREFETCH:https://cdn/104.ts
 "#;
-        let (pl, segs) = rewrite_playlist(raw, "http://192.168.0.15:8787", 2, true).unwrap();
+        let (pl, segs) = rewrite_playlist(raw, "http://192.168.0.15:8787", 2, 1, true).unwrap();
         let text = String::from_utf8(pl.to_vec()).unwrap();
-        assert!(text.contains("#EXT-X-TARGETDURATION:2"));
+        assert!(text.contains("#EXT-X-TARGETDURATION:1"));
         assert!(text.contains("#EXT-X-MEDIA-SEQUENCE:102"));
         assert!(text.contains("http://192.168.0.15:8787/seg/102.ts"));
         assert!(text.contains("http://192.168.0.15:8787/seg/103.ts"));

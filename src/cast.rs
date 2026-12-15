@@ -114,8 +114,11 @@ pub struct CastClient {
 
 impl CastClient {
     pub async fn connect(host: &str, port: u16) -> Result<Self> {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let cfg = ClientConfig::builder()
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let cfg = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .context("TLS protocol versions failed")?
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoCertVerify))
             .with_no_client_auth();

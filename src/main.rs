@@ -42,8 +42,11 @@ enum Commands {
         #[arg(long)]
         public_base: Option<String>,
         /// Number of completed 2s segments to keep in the LL-HLS sliding window
-        #[arg(long, default_value_t = 3)]
+        #[arg(long, default_value_t = 2)]
         window: usize,
+        /// Target duration advertised to the Chromecast player (1s = ultra-low-latency polling)
+        #[arg(long, default_value_t = 1)]
+        target_duration: u64,
         /// Promote Twitch's live #EXT-X-TWITCH-PREFETCH segment (lowest possible latency)
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         prefetch: bool,
@@ -139,6 +142,7 @@ async fn main() -> Result<()> {
             bind,
             public_base,
             window,
+            target_duration,
             prefetch,
             direct,
             keep,
@@ -151,6 +155,7 @@ async fn main() -> Result<()> {
                 bind,
                 public_base,
                 window,
+                target_duration,
                 prefetch,
                 direct,
                 keep,
@@ -171,6 +176,7 @@ async fn run_play(
     bind: SocketAddr,
     public_base: Option<String>,
     window: usize,
+    target_duration: u64,
     prefetch: bool,
     direct: bool,
     keep: bool,
@@ -211,6 +217,7 @@ async fn run_play(
                         bind_addr: bind,
                         public_base: pub_base.clone(),
                         window,
+                        target_duration,
                         promote_prefetch: prefetch,
                     },
                 )
