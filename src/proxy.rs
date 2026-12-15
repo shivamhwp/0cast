@@ -301,6 +301,8 @@ async fn prefetcher_loop(state: Arc<ProxyState>, spec: SourceSpec, initial_url: 
             }
         }
 
+        let poll_start = Instant::now();
+        let mut poll_ok = false;
         match state
             .client
             .get(&upstream_url)
@@ -324,6 +326,7 @@ async fn prefetcher_loop(state: Arc<ProxyState>, spec: SourceSpec, initial_url: 
                             *state.playlist.write().await = pl_bytes;
                             state.mark_live();
                             fail_streak = 0;
+                            poll_ok = true;
                         }
                     } else {
                         fail_streak += 1;
@@ -335,7 +338,13 @@ async fn prefetcher_loop(state: Arc<ProxyState>, spec: SourceSpec, initial_url: 
             }
         }
 
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        let cadence = Duration::from_millis(300);
+        let delay = if poll_ok {
+            cadence.saturating_sub(poll_start.elapsed())
+        } else {
+            cadence
+        };
+        tokio::time::sleep(delay).await;
     }
 }
 
