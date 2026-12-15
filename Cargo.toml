@@ -2,7 +2,7 @@
 name = "zerocast"
 version = "0.1.0"
 edition = "2021"
-description = "0cast — ultra-low-latency Rust Chromecast streamer with chunked LL-HLS proxy & native Cast v2"
+description = "0cast — low-latency Rust Chromecast streamer with HLS proxy & native Cast v2"
 
 [[bin]]
 name = "0cast"

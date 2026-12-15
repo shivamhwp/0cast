@@ -35,7 +35,7 @@ enum Commands {
         /// Quality selector (best, 1080p, 720p, worst)
         #[arg(long, default_value = "best")]
         quality: String,
-        /// Local bind address for the chunked LL-HLS proxy (e.g. 192.168.0.15:8787)
+        /// Local bind address for the HLS proxy (e.g. 192.168.0.15:8787)
         #[arg(long, default_value = "0.0.0.0:8787")]
         bind: SocketAddr,
         /// Public base URL reachable by the TV (defaults to http://<bind>)
