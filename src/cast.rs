@@ -220,6 +220,16 @@ impl CastClient {
             .await
     }
 
+    pub async fn drain_briefly(&mut self) -> Result<()> {
+        for _ in 0..4 {
+            match self.recv_message(Duration::from_millis(40)).await? {
+                Some(_) => continue,
+                None => break,
+            }
+        }
+        Ok(())
+    }
+
     pub async fn get_receiver_status(&mut self) -> Result<ReceiverStatus> {
         let id = self.next_id();
         self.send_json(

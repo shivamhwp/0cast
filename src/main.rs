@@ -275,9 +275,12 @@ async fn run_play(
     }
 
     // Keep-alive + auto-recovery loop until stream ends or Ctrl+C
+    // Chromecast closes idle TLS sockets after ~10s without heartbeat PING/PONG,
+    // so we tick every 4s to keep the Cast v2 socket alive and run full checks every 16s.
     let mut offline_streak: u32 = 0;
     let mut last_time: Option<f64> = None;
     let mut stalled_streak: u32 = 0;
+    let mut tick: u64 = 0;
 
     loop {
         tokio::select! {
@@ -285,7 +288,22 @@ async fn run_play(
                 info!("Ctrl+C received, exiting cleanly");
                 break;
             }
-            _ = tokio::time::sleep(Duration::from_secs(15)) => {}
+            _ = tokio::time::sleep(Duration::from_secs(4)) => {}
+        }
+        tick += 1;
+
+        if let Err(e) = cc.ping().await {
+            warn!("Cast heartbeat ping failed ({e:#}); reconnecting");
+            if let Ok(new_cc) = cast::CastClient::connect(&tv, port).await {
+                cc = new_cc;
+            }
+            continue;
+        }
+        // Drain any pending PONG/PING frames without blocking
+        let _ = cc.drain_briefly().await;
+
+        if tick % 4 != 0 {
+            continue;
         }
 
         if let Some(ref ps) = proxy_state {
