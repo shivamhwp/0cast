@@ -47,7 +47,7 @@ enum Commands {
         /// EXT-X-TARGETDURATION (seconds) advertised to the Chromecast player
         #[arg(long, default_value_t = 2)]
         target_duration: u64,
-        /// Promote Twitch #EXT-X-TWITCH-PREFETCH entries to regular segments (experimental; served only once fully downloaded)
+        /// Promote Twitch #EXT-X-TWITCH-PREFETCH entries to regular segments (experimental)
         #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
         prefetch: bool,
         /// Bypass local proxy and cast the upstream URL directly to the TV
