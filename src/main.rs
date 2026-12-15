@@ -8,7 +8,7 @@ use std::{net::SocketAddr, sync::atomic::Ordering, time::Duration};
 use tracing::{error, info, warn};
 
 #[derive(Parser)]
-#[command(name = "0cast", version, about = "Ultra-low-latency Rust Chromecast streamer")]
+#[command(name = "0cast", version, about = "Low-latency Rust Chromecast streamer")]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -41,14 +41,14 @@ enum Commands {
         /// Public base URL reachable by the TV (defaults to http://<bind>)
         #[arg(long)]
         public_base: Option<String>,
-        /// Number of completed 2s segments to keep in the LL-HLS sliding window
-        #[arg(long, default_value_t = 2)]
+        /// Number of completed segments to keep in the proxied HLS playlist window
+        #[arg(long, default_value_t = 3)]
         window: usize,
-        /// Target duration advertised to the Chromecast player (1s = ultra-low-latency polling)
-        #[arg(long, default_value_t = 1)]
+        /// EXT-X-TARGETDURATION (seconds) advertised to the Chromecast player
+        #[arg(long, default_value_t = 2)]
         target_duration: u64,
-        /// Promote Twitch's live #EXT-X-TWITCH-PREFETCH segment (lowest possible latency)
-        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        /// Promote Twitch #EXT-X-TWITCH-PREFETCH entries to regular segments (experimental; served only once fully downloaded)
+        #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
         prefetch: bool,
         /// Bypass local proxy and cast the upstream URL directly to the TV
         #[arg(long, default_value_t = false)]
