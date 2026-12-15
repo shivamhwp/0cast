@@ -1,0 +1,494 @@
+use crate::source::{ResolvedSource, SourceSpec};
+use anyhow::Result;
+use axum::{
+    body::Body,
+    extract::{Path, State},
+    http::{header, HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
+    routing::get,
+    Router,
+};
+use bytes::Bytes;
+use futures_util::StreamExt;
+use reqwest::Client;
+use std::{
+    collections::{HashMap, VecDeque},
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
+use tokio::sync::{Notify, RwLock};
+use tower_http::cors::{Any, CorsLayer};
+use tracing::{debug, info, warn};
+
+const MAX_CACHED_SEGS: usize = 24;
+const TOKEN_REFRESH_SECS: u64 = 450; // 7.5 min (before Twitch ~10m expiry)
+
+#[derive(Debug, Clone)]
+pub struct ProxyConfig {
+    pub bind_addr: SocketAddr,
+    pub public_base: String,
+    pub window: usize,
+    pub promote_prefetch: bool,
+}
+
+/// Chunked stream-through buffer for a single `.ts` segment.
+/// Writers push `Bytes` chunks as they arrive from CloudFront; readers stream them
+/// to the TV immediately without waiting for the full 2s segment to finish.
+struct SegmentBuffer {
+    chunks: RwLock<Vec<Bytes>>,
+    done: AtomicBool,
+    failed: AtomicBool,
+    notify: Notify,
+}
+
+impl SegmentBuffer {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            chunks: RwLock::new(Vec::with_capacity(32)),
+            done: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+            notify: Notify::new(),
+        })
+    }
+
+    async fn push(&self, chunk: Bytes) {
+        self.chunks.write().await.push(chunk);
+        self.notify.notify_waiters();
+    }
+
+    fn finish(&self, ok: bool) {
+        if !ok {
+            self.failed.store(true, Ordering::Release);
+        }
+        self.done.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+}
+
+pub struct ProxyState {
+    client: Client,
+    public_base: String,
+    window: usize,
+    promote_prefetch: bool,
+    playlist: RwLock<Bytes>,
+    segments: RwLock<HashMap<String, Arc<SegmentBuffer>>>,
+    seg_order: RwLock<VecDeque<String>>,
+    last_live_ms: AtomicU64,
+    start_instant: Instant,
+    pub m3u8_hits: AtomicU64,
+    pub seg_hits: AtomicU64,
+    local_file: Option<(PathBuf, String)>,
+}
+
+impl ProxyState {
+    pub fn is_live_recent(&self, max_age_secs: u64) -> bool {
+        let last = self.last_live_ms.load(Ordering::Relaxed);
+        if last == 0 {
+            return false;
+        }
+        let now = self.start_instant.elapsed().as_millis() as u64;
+        now.saturating_sub(last) < max_age_secs * 1000
+    }
+
+    fn mark_live(&self) {
+        let now = self.start_instant.elapsed().as_millis() as u64;
+        self.last_live_ms.store(now, Ordering::Relaxed);
+    }
+
+    async fn ensure_segment(self: &Arc<Self>, key: String, upstream_url: String) {
+        {
+            let map = self.segments.read().await;
+            if map.contains_key(&key) {
+                return;
+            }
+        }
+
+        let buf = SegmentBuffer::new();
+        {
+            let mut map = self.segments.write().await;
+            if map.contains_key(&key) {
+                return;
+            }
+            map.insert(key.clone(), buf.clone());
+        }
+        {
+            let mut order = self.seg_order.write().await;
+            order.push_back(key.clone());
+            while order.len() > MAX_CACHED_SEGS {
+                if let Some(old_k) = order.pop_front() {
+                    self.segments.write().await.remove(&old_k);
+                }
+            }
+        }
+
+        let client = self.client.clone();
+        tokio::spawn(async move {
+            match client
+                .get(&upstream_url)
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    let mut stream = resp.bytes_stream();
+                    let mut got_any = false;
+                    while let Some(item) = stream.next().await {
+                        match item {
+                            Ok(chunk) if !chunk.is_empty() => {
+                                got_any = true;
+                                buf.push(chunk).await;
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                debug!("Segment {key} stream err: {e}");
+                                buf.finish(got_any);
+                                return;
+                            }
+                        }
+                    }
+                    buf.finish(got_any);
+                }
+                Ok(resp) => {
+                    debug!("Segment {key} HTTP {}", resp.status());
+                    buf.finish(false);
+                }
+                Err(e) => {
+                    debug!("Segment {key} fetch err: {e}");
+                    buf.finish(false);
+                }
+            }
+        });
+    }
+}
+
+pub async fn start_hls_proxy(
+    client: Client,
+    spec: SourceSpec,
+    initial_playlist_url: String,
+    cfg: ProxyConfig,
+) -> Result<Arc<ProxyState>> {
+    let state = Arc::new(ProxyState {
+        client: client.clone(),
+        public_base: cfg.public_base.trim_end_matches('/').to_string(),
+        window: cfg.window.max(2),
+        promote_prefetch: cfg.promote_prefetch,
+        playlist: RwLock::new(Bytes::new()),
+        segments: RwLock::new(HashMap::new()),
+        seg_order: RwLock::new(VecDeque::new()),
+        last_live_ms: AtomicU64::new(0),
+        start_instant: Instant::now(),
+        m3u8_hits: AtomicU64::new(0),
+        seg_hits: AtomicU64::new(0),
+        local_file: None,
+    });
+
+    // Spawn background playlist poller + segment prefetcher
+    let pf_state = state.clone();
+    tokio::spawn(async move {
+        prefetcher_loop(pf_state, spec, initial_playlist_url).await;
+    });
+
+    spawn_http_server(cfg.bind_addr, state.clone()).await?;
+
+    // Wait briefly for initial playlist warm-up
+    for _ in 0..40 {
+        if !state.playlist.read().await.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+
+    Ok(state)
+}
+
+pub async fn start_file_server(
+    client: Client,
+    path: PathBuf,
+    content_type: String,
+    bind_addr: SocketAddr,
+    public_base: String,
+) -> Result<Arc<ProxyState>> {
+    let state = Arc::new(ProxyState {
+        client,
+        public_base: public_base.trim_end_matches('/').to_string(),
+        window: 3,
+        promote_prefetch: false,
+        playlist: RwLock::new(Bytes::new()),
+        segments: RwLock::new(HashMap::new()),
+        seg_order: RwLock::new(VecDeque::new()),
+        last_live_ms: AtomicU64::new(1),
+        start_instant: Instant::now(),
+        m3u8_hits: AtomicU64::new(0),
+        seg_hits: AtomicU64::new(0),
+        local_file: Some((path, content_type)),
+    });
+    spawn_http_server(bind_addr, state.clone()).await?;
+    Ok(state)
+}
+
+async fn spawn_http_server(bind_addr: SocketAddr, state: Arc<ProxyState>) -> Result<()> {
+    let cors = CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods(Any)
+        .allow_headers(Any);
+
+    let app = Router::new()
+        .route("/live.m3u8", get(handle_playlist))
+        .route("/seg/{key}", get(handle_segment))
+        .route("/file", get(handle_local_file))
+        .layer(cors)
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind(bind_addr).await?;
+    info!("0cast HTTP engine listening on http://{bind_addr}");
+    tokio::spawn(async move {
+        if let Err(e) = axum::serve(listener, app).await {
+            warn!("HTTP server exited: {e}");
+        }
+    });
+    Ok(())
+}
+
+async fn prefetcher_loop(state: Arc<ProxyState>, spec: SourceSpec, initial_url: String) {
+    let mut upstream_url = initial_url;
+    let mut fetched_at = Instant::now();
+    let mut fail_streak: u32 = 0;
+
+    loop {
+        if fetched_at.elapsed().as_secs() >= TOKEN_REFRESH_SECS || fail_streak >= 3 {
+            match spec.resolve(&state.client).await {
+                Ok(ResolvedSource::Hls { playlist_url, .. }) => {
+                    upstream_url = playlist_url;
+                    fetched_at = Instant::now();
+                    fail_streak = 0;
+                    info!("Proactively refreshed upstream LL-HLS session URL");
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    debug!("Upstream refresh failed: {e:#}");
+                }
+            }
+        }
+
+        match state
+            .client
+            .get(&upstream_url)
+            .timeout(Duration::from_secs(4))
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                if let Ok(body) = resp.text().await {
+                    if body.contains("#EXTINF:") && !body.contains("#EXT-X-ENDLIST") {
+                        if let Some((pl_bytes, segs)) = rewrite_playlist(
+                            &body,
+                            &state.public_base,
+                            state.window,
+                            state.promote_prefetch,
+                        ) {
+                            for (key, url) in segs {
+                                state.ensure_segment(key, url).await;
+                            }
+                            *state.playlist.write().await = pl_bytes;
+                            state.mark_live();
+                            fail_streak = 0;
+                        }
+                    } else {
+                        fail_streak += 1;
+                    }
+                }
+            }
+            _ => {
+                fail_streak += 1;
+            }
+        }
+
+        tokio::time::sleep(Duration::from_millis(800)).await;
+    }
+}
+
+fn rewrite_playlist(
+    raw: &str,
+    public_base: &str,
+    window: usize,
+    promote_prefetch: bool,
+) -> Option<(Bytes, Vec<(String, String)>)> {
+    let lines: Vec<&str> = raw.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let mut orig_seq: u64 = 0;
+    let mut segments: Vec<(bool, String, String)> = Vec::new();
+    let mut prefetches: Vec<String> = Vec::new();
+    let mut pending_disc = false;
+
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        if let Some(v) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
+            orig_seq = v.trim().parse().unwrap_or(0);
+        } else if line == "#EXT-X-DISCONTINUITY" {
+            pending_disc = true;
+        } else if line.starts_with("#EXTINF:") {
+            let mut j = i + 1;
+            while j < lines.len() && lines[j].starts_with('#') {
+                j += 1;
+            }
+            if j < lines.len() {
+                segments.push((pending_disc, line.to_string(), lines[j].to_string()));
+                pending_disc = false;
+                i = j;
+            }
+        } else if let Some(p) = line.strip_prefix("#EXT-X-TWITCH-PREFETCH:") {
+            prefetches.push(p.trim().to_string());
+        }
+        i += 1;
+    }
+
+    if segments.is_empty() {
+        return None;
+    }
+
+    let drop_count = segments.len().saturating_sub(window);
+    let mut kept = segments[drop_count..].to_vec();
+    let new_seq = orig_seq + drop_count as u64;
+
+    if promote_prefetch {
+        if let Some(pf_url) = prefetches.first() {
+            kept.push((false, "#EXTINF:2.000,live".to_string(), pf_url.clone()));
+        }
+    }
+
+    let mut out = String::with_capacity(512);
+    out.push_str("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n");
+    out.push_str(&format!("#EXT-X-MEDIA-SEQUENCE:{new_seq}\n"));
+
+    let mut to_fetch = Vec::with_capacity(kept.len());
+    for (idx, (disc, extinf, url)) in kept.into_iter().enumerate() {
+        let seq = new_seq + idx as u64;
+        let key = format!("{seq}.ts");
+        if disc && idx > 0 {
+            out.push_str("#EXT-X-DISCONTINUITY\n");
+        }
+        out.push_str(&extinf);
+        out.push('\n');
+        out.push_str(&format!("{public_base}/seg/{key}\n"));
+        to_fetch.push((key, url));
+    }
+
+    Some((Bytes::from(out), to_fetch))
+}
+
+async fn handle_playlist(State(state): State<Arc<ProxyState>>) -> Response {
+    let data = state.playlist.read().await.clone();
+    if data.is_empty() {
+        return (StatusCode::SERVICE_UNAVAILABLE, "Warming up").into_response();
+    }
+    state.m3u8_hits.fetch_add(1, Ordering::Relaxed);
+    (
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/vnd.apple.mpegurl"),
+            ),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("no-store, no-cache"),
+            ),
+        ],
+        data,
+    )
+        .into_response()
+}
+
+async fn handle_segment(
+    State(state): State<Arc<ProxyState>>,
+    Path(key): Path<String>,
+) -> Response {
+    state.seg_hits.fetch_add(1, Ordering::Relaxed);
+    let buf = { state.segments.read().await.get(&key).cloned() };
+    let Some(buf) = buf else {
+        return (StatusCode::NOT_FOUND, "Segment expired").into_response();
+    };
+
+    // Stream chunks live as they arrive from upstream (zero full-segment wait!)
+    let stream = futures_util::stream::unfold((buf, 0usize), |(buf, mut idx)| async move {
+        loop {
+            let chunk_opt = {
+                let guard = buf.chunks.read().await;
+                guard.get(idx).cloned()
+            };
+            if let Some(chunk) = chunk_opt {
+                idx += 1;
+                return Some((Ok::<Bytes, std::io::Error>(chunk), (buf, idx)));
+            }
+            if buf.done.load(Ordering::Acquire) {
+                return None;
+            }
+            // Wait for the next chunk notification (with safety timeout)
+            let _ = tokio::time::timeout(Duration::from_secs(5), buf.notify.notified()).await;
+        }
+    });
+
+    (
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static("video/mp2t")),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=60"),
+            ),
+        ],
+        Body::from_stream(stream),
+    )
+        .into_response()
+}
+
+async fn handle_local_file(State(state): State<Arc<ProxyState>>) -> Response {
+    let Some((path, ct)) = &state.local_file else {
+        return (StatusCode::NOT_FOUND, "No local file configured").into_response();
+    };
+    match tokio::fs::read(path).await {
+        Ok(bytes) => (
+            [(
+                header::CONTENT_TYPE,
+                HeaderValue::from_str(ct).unwrap_or(HeaderValue::from_static("video/mp4")),
+            )],
+            bytes,
+        )
+            .into_response(),
+        Err(_) => (StatusCode::NOT_FOUND, "File unreadable").into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rewrites_and_promotes_prefetch() {
+        let raw = r#"#EXTM3U
+#EXT-X-VERSION:3
+#EXT-X-TARGETDURATION:6
+#EXT-X-MEDIA-SEQUENCE:100
+#EXTINF:2.000,live
+https://cdn/100.ts
+#EXTINF:2.000,live
+https://cdn/101.ts
+#EXTINF:2.000,live
+https://cdn/102.ts
+#EXTINF:2.000,live
+https://cdn/103.ts
+#EXT-X-TWITCH-PREFETCH:https://cdn/104.ts
+"#;
+        let (pl, segs) = rewrite_playlist(raw, "http://192.168.0.15:8787", 2, true).unwrap();
+        let text = String::from_utf8(pl.to_vec()).unwrap();
+        assert!(text.contains("#EXT-X-TARGETDURATION:2"));
+        assert!(text.contains("#EXT-X-MEDIA-SEQUENCE:102"));
+        assert!(text.contains("http://192.168.0.15:8787/seg/102.ts"));
+        assert!(text.contains("http://192.168.0.15:8787/seg/103.ts"));
+        assert!(text.contains("http://192.168.0.15:8787/seg/104.ts"));
+        assert_eq!(segs.len(), 3);
+    }
+}
