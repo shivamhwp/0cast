@@ -1,7 +1,6 @@
 use crate::source::{ResolvedSource, SourceSpec};
 use anyhow::Result;
 use axum::{
-    body::Body,
     extract::{Path, State},
     http::{header, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
@@ -451,34 +450,42 @@ async fn handle_segment(
         return (StatusCode::NOT_FOUND, "Segment expired").into_response();
     };
 
-    // Stream chunks live as they arrive from upstream (zero full-segment wait!)
-    let stream = futures_util::stream::unfold((buf, 0usize), |(buf, mut idx)| async move {
-        loop {
-            let chunk_opt = {
-                let guard = buf.chunks.read().await;
-                guard.get(idx).cloned()
-            };
-            if let Some(chunk) = chunk_opt {
-                idx += 1;
-                return Some((Ok::<Bytes, std::io::Error>(chunk), (buf, idx)));
-            }
-            if buf.done.load(Ordering::Acquire) {
-                return None;
-            }
-            // Wait for the next chunk notification (with safety timeout)
-            let _ = tokio::time::timeout(Duration::from_secs(5), buf.notify.notified()).await;
-        }
-    });
+    // Wait for in-flight download to finish so we always send an exact Content-Length
+    // (Android TV / Chromecast Default Media Receiver stalls on chunked TS without Content-Length).
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while !buf.done.load(Ordering::Acquire) && Instant::now() < deadline {
+        let _ = tokio::time::timeout(Duration::from_millis(250), buf.notify.notified()).await;
+    }
+
+    if buf.failed.load(Ordering::Acquire) {
+        return (StatusCode::BAD_GATEWAY, "Upstream segment failed").into_response();
+    }
+
+    let chunks = buf.chunks.read().await;
+    let total_len: usize = chunks.iter().map(|c| c.len()).sum();
+    if total_len == 0 {
+        return (StatusCode::BAD_GATEWAY, "Empty segment").into_response();
+    }
+    let mut out = bytes::BytesMut::with_capacity(total_len);
+    for c in chunks.iter() {
+        out.extend_from_slice(c);
+    }
+    let payload = out.freeze();
 
     (
         [
             (header::CONTENT_TYPE, HeaderValue::from_static("video/mp2t")),
             (
+                header::CONTENT_LENGTH,
+                HeaderValue::from_str(&payload.len().to_string())
+                    .unwrap_or(HeaderValue::from_static("0")),
+            ),
+            (
                 header::CACHE_CONTROL,
                 HeaderValue::from_static("public, max-age=60"),
             ),
         ],
-        Body::from_stream(stream),
+        payload,
     )
         .into_response()
 }
