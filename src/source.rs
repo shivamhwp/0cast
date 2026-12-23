@@ -11,11 +11,7 @@ const TWITCH_CLIENT_ID: &str = "kimne78kx3ncx6brgo4mv6wki5h1ko";
 #[derive(Debug, Clone)]
 pub enum ResolvedSource {
     /// Live or VOD HLS playlist URL (can be proxied through the LL-HLS engine or cast directly)
-    Hls {
-        playlist_url: String,
-        title: String,
-        is_live: bool,
-    },
+    Hls { playlist_url: String, title: String },
     /// Direct progressive media URL (MP4, WebM, etc.)
     DirectMedia {
         url: String,
@@ -38,8 +34,19 @@ pub struct SourceSpec {
 
 impl SourceSpec {
     pub fn new(raw: impl Into<String>, quality: impl Into<String>) -> Self {
+        let mut raw: String = raw.into().trim().to_string();
+        // Accept links pasted without a scheme, like `twitch.tv/theo`.
+        let host = raw.split('/').next().unwrap_or("");
+        if raw.contains('/')
+            && host.contains('.')
+            && !host.starts_with('.')
+            && !raw.contains("://")
+            && !Path::new(&raw).exists()
+        {
+            raw = format!("https://{raw}");
+        }
         Self {
-            raw: raw.into(),
+            raw,
             quality: quality.into(),
         }
     }
@@ -62,7 +69,10 @@ impl SourceSpec {
                 }
             }
         }
-        if !s.contains("://") && !s.contains('/') && !s.contains('.') && !Path::new(s).exists() {
+        if !s.is_empty()
+            && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && !Path::new(s).exists()
+        {
             return Some(s.to_lowercase());
         }
         None
@@ -107,7 +117,6 @@ impl SourceSpec {
                     return Ok(ResolvedSource::Hls {
                         playlist_url,
                         title: format!("{} - Twitch", capitalize(&channel)),
-                        is_live: true,
                     });
                 }
                 Err(e) => {
@@ -121,7 +130,6 @@ impl SourceSpec {
                         return Ok(ResolvedSource::Hls {
                             playlist_url: url,
                             title: format!("{} - Twitch", capitalize(&channel)),
-                            is_live: true,
                         });
                     }
                     return Err(e);
@@ -136,7 +144,6 @@ impl SourceSpec {
                 return Ok(ResolvedSource::Hls {
                     playlist_url: s.to_string(),
                     title: u.host_str().unwrap_or("Live Stream").to_string(),
-                    is_live: true,
                 });
             }
             if path_lower.ends_with(".mp4") || path_lower.ends_with(".webm") {
@@ -158,26 +165,30 @@ impl SourceSpec {
         }
 
         // 4. Universal fallback: yt-dlp -> streamlink
-        if let Ok((url, title, is_hls)) = resolve_via_ytdlp(s).await {
-            if is_hls {
+        let ytdlp_err = match resolve_via_ytdlp(s).await {
+            Ok((playlist_url, title, true)) => {
                 return Ok(ResolvedSource::Hls {
-                    playlist_url: url,
+                    playlist_url,
                     title,
-                    is_live: true,
                 });
             }
-            return Ok(ResolvedSource::DirectMedia {
-                url,
-                content_type: "video/mp4".to_string(),
-                title,
-            });
-        }
+            Ok((url, title, false)) => {
+                return Ok(ResolvedSource::DirectMedia {
+                    url,
+                    content_type: "video/mp4".to_string(),
+                    title,
+                });
+            }
+            Err(e) => e,
+        };
 
-        let url = resolve_via_streamlink(s, &self.quality).await?;
+        // Streamlink is optional, so yt-dlp's reason is the useful one when both fail.
+        let url = resolve_via_streamlink(s, &self.quality)
+            .await
+            .map_err(|_| ytdlp_err)?;
         Ok(ResolvedSource::Hls {
             playlist_url: url,
             title: s.to_string(),
-            is_live: true,
         })
     }
 }
@@ -255,7 +266,11 @@ async fn resolve_twitch_native(client: &Client, channel: &str, quality: &str) ->
         .append_pair("cdm", "wv")
         .append_pair("player_version", "1.35.0");
 
-    let resp = client.get(usher).send().await.context("Usher request failed")?;
+    let resp = client
+        .get(usher)
+        .send()
+        .await
+        .context("Usher request failed")?;
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
         bail!("Twitch channel '{channel}' is currently offline");
     }
@@ -277,7 +292,7 @@ struct Variant {
     url: String,
 }
 
-fn pick_variant(master_m3u8: &str, quality: &str) -> Option<String> {
+pub fn pick_variant(master_m3u8: &str, quality: &str) -> Option<String> {
     let lines: Vec<&str> = master_m3u8
         .lines()
         .map(str::trim)
@@ -339,7 +354,9 @@ fn pick_variant(master_m3u8: &str, quality: &str) -> Option<String> {
     // Match by video name or resolution height (e.g. "720p", "1080p")
     if let Some(found) = variants.iter().find(|v| {
         v.video_name.to_lowercase().contains(&q)
-            || v.resolution.to_lowercase().contains(q.trim_end_matches('p'))
+            || v.resolution
+                .to_lowercase()
+                .contains(q.trim_end_matches('p'))
     }) {
         return Some(found.url.clone());
     }
@@ -363,7 +380,7 @@ fn extract_attr(line: &str, key: &str) -> Option<String> {
 
 async fn resolve_via_streamlink(url: &str, quality: &str) -> Result<String> {
     let out = Command::new("streamlink")
-        .args(["--twitch-low-latency", "--stream-url", url, quality])
+        .args(["--twitch-low-latency", "--stream-url", "--", url, quality])
         .output()
         .await
         .context("Failed to invoke streamlink")?;
@@ -391,6 +408,7 @@ async fn resolve_via_ytdlp(url: &str) -> Result<(String, String, bool)> {
             "%(title)s",
             "--print",
             "%(url)s",
+            "--",
             url,
         ])
         .output()

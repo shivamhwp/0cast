@@ -1,5 +1,5 @@
-use crate::source::{ResolvedSource, SourceSpec};
-use anyhow::Result;
+use crate::source::{pick_variant, ResolvedSource, SourceSpec};
+use anyhow::{bail, Context, Result};
 use axum::{
     extract::{Path, State},
     http::{header, HeaderValue, StatusCode},
@@ -21,11 +21,19 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::{Notify, RwLock};
-use tower_http::cors::{Any, CorsLayer};
+use tokio::task::JoinSet;
+use tower_http::{
+    cors::{Any, CorsLayer},
+    services::ServeFile,
+};
 use tracing::{debug, info, warn};
+use url::Url;
 
 const MAX_CACHED_SEGS: usize = 24;
-const TOKEN_REFRESH_SECS: u64 = 450; // 7.5 min (before Twitch ~10m expiry)
+/// Look the stream up again after this long without new video.
+const STALE_SECS: u64 = 15;
+/// Pause between lookups. Each new Twitch session starts with an ad, so never do it early.
+const REFRESH_GAP: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone)]
 pub struct ProxyConfig {
@@ -40,6 +48,7 @@ pub struct ProxyConfig {
 /// Writers push `Bytes` chunks as they arrive from CloudFront; `handle_segment` waits
 /// until the download is done and serves the whole segment with an exact Content-Length.
 struct SegmentBuffer {
+    url: String,
     chunks: RwLock<Vec<Bytes>>,
     done: AtomicBool,
     failed: AtomicBool,
@@ -47,8 +56,9 @@ struct SegmentBuffer {
 }
 
 impl SegmentBuffer {
-    fn new() -> Arc<Self> {
+    fn new(url: &str) -> Arc<Self> {
         Arc::new(Self {
+            url: url.to_string(),
             chunks: RwLock::new(Vec::with_capacity(32)),
             done: AtomicBool::new(false),
             failed: AtomicBool::new(false),
@@ -70,6 +80,12 @@ impl SegmentBuffer {
     }
 }
 
+/// A running proxy or file server. Dropping it stops the server and frees the port.
+pub struct Server {
+    pub state: Option<Arc<ProxyState>>,
+    _tasks: JoinSet<()>,
+}
+
 pub struct ProxyState {
     client: Client,
     public_base: String,
@@ -83,7 +99,6 @@ pub struct ProxyState {
     start_instant: Instant,
     pub m3u8_hits: AtomicU64,
     pub seg_hits: AtomicU64,
-    local_file: Option<(PathBuf, String)>,
 }
 
 impl ProxyState {
@@ -98,26 +113,26 @@ impl ProxyState {
 
     fn mark_live(&self) {
         let now = self.start_instant.elapsed().as_millis() as u64;
-        self.last_live_ms.store(now, Ordering::Relaxed);
+        // 0 means never
+        self.last_live_ms.store(now.max(1), Ordering::Relaxed);
     }
 
     async fn ensure_segment(self: &Arc<Self>, key: String, upstream_url: String) {
-        {
-            let map = self.segments.read().await;
-            if map.contains_key(&key) {
-                return;
-            }
+        // Fetch again if the last try failed, or if the guess at an upcoming segment was wrong.
+        let is_current =
+            |b: &Arc<SegmentBuffer>| b.url == upstream_url && !b.failed.load(Ordering::Acquire);
+        if self.segments.read().await.get(&key).is_some_and(is_current) {
+            return;
         }
 
-        let buf = SegmentBuffer::new();
-        {
-            let mut map = self.segments.write().await;
-            if map.contains_key(&key) {
-                return;
-            }
-            map.insert(key.clone(), buf.clone());
-        }
-        {
+        let buf = SegmentBuffer::new(&upstream_url);
+        let replaced = self
+            .segments
+            .write()
+            .await
+            .insert(key.clone(), buf.clone())
+            .is_some();
+        if !replaced {
             let mut order = self.seg_order.write().await;
             order.push_back(key.clone());
             while order.len() > MAX_CACHED_SEGS {
@@ -172,7 +187,7 @@ pub async fn start_hls_proxy(
     spec: SourceSpec,
     initial_playlist_url: String,
     cfg: ProxyConfig,
-) -> Result<Arc<ProxyState>> {
+) -> Result<Server> {
     let state = Arc::new(ProxyState {
         client: client.clone(),
         public_base: cfg.public_base.trim_end_matches('/').to_string(),
@@ -186,75 +201,113 @@ pub async fn start_hls_proxy(
         start_instant: Instant::now(),
         m3u8_hits: AtomicU64::new(0),
         seg_hits: AtomicU64::new(0),
-        local_file: None,
     });
-
-    // Spawn background playlist poller + segment prefetcher
-    let pf_state = state.clone();
-    tokio::spawn(async move {
-        prefetcher_loop(pf_state, spec, initial_playlist_url).await;
-    });
-
-    spawn_http_server(cfg.bind_addr, state.clone()).await?;
-
-    // Wait briefly for initial playlist warm-up
-    for _ in 0..40 {
-        if !state.playlist.read().await.is_empty() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(150)).await;
-    }
-
-    Ok(state)
-}
-
-pub async fn start_file_server(
-    client: Client,
-    path: PathBuf,
-    content_type: String,
-    bind_addr: SocketAddr,
-    public_base: String,
-) -> Result<Arc<ProxyState>> {
-    let state = Arc::new(ProxyState {
-        client,
-        public_base: public_base.trim_end_matches('/').to_string(),
-        window: 2,
-        target_duration: 1,
-        promote_prefetch: false,
-        playlist: RwLock::new(Bytes::new()),
-        segments: RwLock::new(HashMap::new()),
-        seg_order: RwLock::new(VecDeque::new()),
-        last_live_ms: AtomicU64::new(1),
-        start_instant: Instant::now(),
-        m3u8_hits: AtomicU64::new(0),
-        seg_hits: AtomicU64::new(0),
-        local_file: Some((path, content_type)),
-    });
-    spawn_http_server(bind_addr, state.clone()).await?;
-    Ok(state)
-}
-
-async fn spawn_http_server(bind_addr: SocketAddr, state: Arc<ProxyState>) -> Result<()> {
-    let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any);
 
     let app = Router::new()
         .route("/live.m3u8", get(handle_playlist))
         .route("/seg/{key}", get(handle_segment))
-        .route("/file", get(handle_local_file))
-        .layer(cors)
-        .with_state(state);
+        .with_state(state.clone());
+    let mut tasks = spawn_http_server(cfg.bind_addr, app).await?;
+    tasks.spawn(prefetcher_loop(state.clone(), spec, initial_playlist_url));
 
-    let listener = tokio::net::TcpListener::bind(bind_addr).await?;
+    for _ in 0..60 {
+        if !state.playlist.read().await.is_empty() {
+            return Ok(Server {
+                state: Some(state),
+                _tasks: tasks,
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    bail!("The stream did not send any video")
+}
+
+/// Serve one local file, with the Range support TVs need to start and seek MP4s.
+pub async fn start_file_server(path: PathBuf, bind_addr: SocketAddr) -> Result<Server> {
+    let app = Router::new().route_service("/file", ServeFile::new(path));
+    Ok(Server {
+        state: None,
+        _tasks: spawn_http_server(bind_addr, app).await?,
+    })
+}
+
+async fn spawn_http_server(bind_addr: SocketAddr, app: Router) -> Result<JoinSet<()>> {
+    let app = app.layer(
+        CorsLayer::new()
+            .allow_origin(Any)
+            .allow_methods(Any)
+            .allow_headers(Any)
+            .expose_headers(Any),
+    );
+    let listener = tokio::net::TcpListener::bind(bind_addr)
+        .await
+        .with_context(|| format!("Can't use {bind_addr}. Is another 0cast running?"))?;
     info!("0cast HTTP engine listening on http://{bind_addr} (TCP_NODELAY)");
-    tokio::spawn(async move {
+    let mut tasks = JoinSet::new();
+    tasks.spawn(async move {
         if let Err(e) = axum::serve(NoDelayListener(listener), app).await {
             warn!("HTTP server exited: {e}");
         }
     });
-    Ok(())
+    Ok(tasks)
+}
+
+/// How the TV should play an HLS URL.
+#[derive(Debug, PartialEq)]
+pub enum HlsPlan {
+    /// Live MPEG-TS media playlist the proxy can serve
+    Proxy(String),
+    /// Anything the proxy can't rewrite: the TV loads it itself
+    Direct { is_live: bool },
+}
+
+pub async fn plan_hls(client: &Client, url: &str, quality: &str) -> Result<HlsPlan> {
+    let (url, body) = fetch_playlist(client, url).await?;
+    if !body.contains("#EXT-X-STREAM-INF") {
+        return Ok(plan_media_playlist(url, &body));
+    }
+    let variant = pick_variant(&body, quality).context("No playable quality in this stream")?;
+    let (variant, media) = fetch_playlist(client, url.join(&variant)?.as_str()).await?;
+    // Separate audio tracks live in the master playlist, so the TV needs that one.
+    let split_audio = body
+        .lines()
+        .any(|l| l.starts_with("#EXT-X-MEDIA:") && l.contains("TYPE=AUDIO") && l.contains("URI="));
+    if split_audio {
+        return Ok(HlsPlan::Direct {
+            is_live: !media.contains("#EXT-X-ENDLIST"),
+        });
+    }
+    Ok(plan_media_playlist(variant, &media))
+}
+
+async fn fetch_playlist(client: &Client, url: &str) -> Result<(Url, String)> {
+    let resp = client
+        .get(url)
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .context("Could not open the stream")?;
+    let url = resp.url().clone();
+    let body = resp.text().await?;
+    if !body.trim_start().starts_with("#EXTM3U") {
+        bail!("This link is not an HLS stream");
+    }
+    Ok((url, body))
+}
+
+fn plan_media_playlist(url: Url, body: &str) -> HlsPlan {
+    let is_live = !body.contains("#EXT-X-ENDLIST");
+    let unsupported = body.lines().any(|l| {
+        l.starts_with("#EXT-X-MAP")
+            || l.starts_with("#EXT-X-BYTERANGE")
+            || (l.starts_with("#EXT-X-KEY") && !l.contains("METHOD=NONE"))
+    });
+    if is_live && !unsupported {
+        HlsPlan::Proxy(url.into())
+    } else {
+        HlsPlan::Direct { is_live }
+    }
 }
 
 struct NoDelayListener(tokio::net::TcpListener);
@@ -280,62 +333,44 @@ impl axum::serve::Listener for NoDelayListener {
     }
 }
 
-async fn prefetcher_loop(state: Arc<ProxyState>, spec: SourceSpec, initial_url: String) {
-    let mut upstream_url = initial_url;
-    let mut fetched_at = Instant::now();
+async fn prefetcher_loop(state: Arc<ProxyState>, spec: SourceSpec, mut upstream_url: String) {
+    let mut timeline = Timeline::default();
+    let mut refreshed_at = Instant::now();
     let mut fail_streak: u32 = 0;
 
     loop {
-        if fetched_at.elapsed().as_secs() >= TOKEN_REFRESH_SECS || fail_streak >= 3 {
-            match spec.resolve(&state.client).await {
-                Ok(ResolvedSource::Hls { playlist_url, .. }) => {
-                    upstream_url = playlist_url;
-                    fetched_at = Instant::now();
-                    fail_streak = 0;
-                    info!("Proactively refreshed upstream LL-HLS session URL");
+        let broken = fail_streak >= 3 || !state.is_live_recent(STALE_SECS);
+        if broken && refreshed_at.elapsed() >= REFRESH_GAP {
+            match refresh_url(&state.client, &spec).await {
+                Ok(url) => {
+                    upstream_url = url;
+                    timeline.start_session();
+                    info!("Stream dropped; reconnected");
                 }
-                Ok(_) => {}
-                Err(e) => {
-                    debug!("Upstream refresh failed: {e:#}");
-                }
+                Err(e) => debug!("Stream lookup failed: {e:#}"),
             }
+            refreshed_at = Instant::now();
+            fail_streak = 0;
         }
 
         let poll_start = Instant::now();
         let mut poll_ok = false;
-        match state
-            .client
-            .get(&upstream_url)
-            .timeout(Duration::from_secs(4))
-            .send()
-            .await
-        {
-            Ok(resp) if resp.status().is_success() => {
-                if let Ok(body) = resp.text().await {
-                    if body.contains("#EXTINF:") && !body.contains("#EXT-X-ENDLIST") {
-                        if let Some((pl_bytes, segs)) = rewrite_playlist(
-                            &body,
-                            &state.public_base,
-                            state.window,
-                            state.target_duration,
-                            state.promote_prefetch,
-                        ) {
-                            for (key, url) in segs {
-                                state.ensure_segment(key, url).await;
-                            }
-                            *state.playlist.write().await = pl_bytes;
-                            state.mark_live();
-                            fail_streak = 0;
-                            poll_ok = true;
-                        }
-                    } else {
-                        fail_streak += 1;
-                    }
+        match fetch_playlist(&state.client, &upstream_url).await {
+            Ok((base, body)) if !body.contains("#EXT-X-ENDLIST") => {
+                if timeline.update(&body, &base, state.window, state.promote_prefetch) {
+                    state.mark_live();
+                }
+                for (key, url) in timeline.downloads() {
+                    state.ensure_segment(key, url).await;
+                }
+                if !timeline.segments.is_empty() {
+                    *state.playlist.write().await =
+                        timeline.render(&state.public_base, state.target_duration);
+                    fail_streak = 0;
+                    poll_ok = true;
                 }
             }
-            _ => {
-                fail_streak += 1;
-            }
+            _ => fail_streak += 1,
         }
 
         let cadence = Duration::from_millis(300);
@@ -348,83 +383,145 @@ async fn prefetcher_loop(state: Arc<ProxyState>, spec: SourceSpec, initial_url: 
     }
 }
 
-fn rewrite_playlist(
-    raw: &str,
-    public_base: &str,
-    window: usize,
-    target_duration: u64,
-    promote_prefetch: bool,
-) -> Option<(Bytes, Vec<(String, String)>)> {
-    let lines: Vec<&str> = raw.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-    let mut orig_seq: u64 = 0;
-    let mut segments: Vec<(bool, String, String)> = Vec::new();
-    let mut prefetches: Vec<String> = Vec::new();
-    let mut pending_disc = false;
+async fn refresh_url(client: &Client, spec: &SourceSpec) -> Result<String> {
+    let ResolvedSource::Hls { playlist_url, .. } = spec.resolve(client).await? else {
+        bail!("no longer an HLS stream");
+    };
+    match plan_hls(client, &playlist_url, &spec.quality).await? {
+        HlsPlan::Proxy(url) => Ok(url),
+        HlsPlan::Direct { .. } => bail!("no longer a live stream"),
+    }
+}
 
-    let mut i = 0;
-    while i < lines.len() {
-        let line = lines[i];
-        if let Some(v) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
-            orig_seq = v.trim().parse().unwrap_or(0);
-        } else if line == "#EXT-X-DISCONTINUITY" {
-            pending_disc = true;
-        } else if line.starts_with("#EXTINF:") {
-            let mut j = i + 1;
-            while j < lines.len() && lines[j].starts_with('#') {
-                j += 1;
+struct Segment {
+    seq: u64,
+    discontinuity: bool,
+    extinf: String,
+    url: String,
+}
+
+/// The playlist the TV sees. Its numbering only ever goes up, even though every new upstream
+/// session starts counting again from 0.
+#[derive(Default)]
+struct Timeline {
+    segments: VecDeque<Segment>,
+    /// Discontinuities that have scrolled out of the window
+    discontinuity_seq: u64,
+    /// Newest upstream number taken from the current session
+    upstream_seq: Option<u64>,
+    /// Next upstream prefetch segment, downloaded before it is listed
+    upcoming: Option<String>,
+}
+
+impl Timeline {
+    fn start_session(&mut self) {
+        self.upstream_seq = None;
+    }
+
+    /// Take over new segments from an upstream playlist. Returns whether there were any.
+    fn update(&mut self, raw: &str, base: &Url, window: usize, promote_prefetch: bool) -> bool {
+        let mut seq: u64 = 0;
+        let mut discontinuity = false;
+        let mut extinf: Option<&str> = None;
+        let mut listed: Vec<Segment> = Vec::new();
+        let mut prefetches: Vec<String> = Vec::new();
+        for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            if let Some(v) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
+                seq = v.trim().parse().unwrap_or(0);
+            } else if line == "#EXT-X-DISCONTINUITY" {
+                discontinuity = true;
+            } else if line.starts_with("#EXTINF:") {
+                extinf = Some(line);
+            } else if let Some(p) = line.strip_prefix("#EXT-X-TWITCH-PREFETCH:") {
+                prefetches.extend(base.join(p.trim()).map(String::from));
+            } else if !line.starts_with('#') {
+                if let (Some(extinf), Ok(url)) = (extinf.take(), base.join(line)) {
+                    listed.push(Segment {
+                        seq,
+                        discontinuity: std::mem::take(&mut discontinuity),
+                        extinf: extinf.to_string(),
+                        url: url.into(),
+                    });
+                }
+                seq += 1;
             }
-            if j < lines.len() {
-                segments.push((pending_disc, line.to_string(), lines[j].to_string()));
-                pending_disc = false;
-                i = j;
+        }
+        // Joining a session: start near the live edge, not at the oldest segment on offer.
+        if self.upstream_seq.is_none() {
+            listed.drain(..listed.len().saturating_sub(window));
+        }
+        let mut prefetches = prefetches.into_iter();
+        self.upcoming = None;
+        if promote_prefetch {
+            if let Some(url) = prefetches.next() {
+                listed.push(Segment {
+                    seq,
+                    discontinuity,
+                    extinf: "#EXTINF:2.000,live".to_string(),
+                    url,
+                });
             }
-        } else if let Some(p) = line.strip_prefix("#EXT-X-TWITCH-PREFETCH:") {
-            prefetches.push(p.trim().to_string());
+            self.upcoming = prefetches.next();
         }
-        i += 1;
-    }
 
-    if segments.is_empty() {
-        return None;
-    }
-
-    let drop_count = segments.len().saturating_sub(window);
-    let mut kept = segments[drop_count..].to_vec();
-    let new_seq = orig_seq + drop_count as u64;
-
-    if promote_prefetch {
-        if let Some(pf_url) = prefetches.first() {
-            kept.push((false, "#EXTINF:2.000,live".to_string(), pf_url.clone()));
+        let mut added = false;
+        for mut segment in listed {
+            let upstream = segment.seq;
+            if self.upstream_seq.is_some_and(|last| upstream <= last) {
+                continue;
+            }
+            if let Some(newest) = self.segments.back() {
+                segment.seq = newest.seq + 1;
+                // A new session, or segments we were too slow to see
+                segment.discontinuity |= self.upstream_seq.is_none_or(|last| upstream > last + 1);
+            }
+            self.upstream_seq = Some(upstream);
+            self.segments.push_back(segment);
+            added = true;
         }
-    }
-
-    let mut out = String::with_capacity(512);
-    out.push_str(&format!(
-        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:{target_duration}\n#EXT-X-MEDIA-SEQUENCE:{new_seq}\n"
-    ));
-
-    let mut to_fetch = Vec::with_capacity(kept.len() + 1);
-    for (idx, (disc, extinf, url)) in kept.into_iter().enumerate() {
-        let seq = new_seq + idx as u64;
-        let key = format!("{seq}.ts");
-        if disc && idx > 0 {
-            out.push_str("#EXT-X-DISCONTINUITY\n");
+        while self.segments.len() > window + usize::from(promote_prefetch) {
+            if self.segments.pop_front().is_some_and(|s| s.discontinuity) {
+                self.discontinuity_seq += 1;
+            }
         }
-        out.push_str(&extinf);
-        out.push('\n');
-        out.push_str(&format!("{public_base}/seg/{key}\n"));
-        to_fetch.push((key, url));
+        added
     }
 
-    // Pre-warm the next prefetch segment in RAM before it even enters the playlist
-    if promote_prefetch {
-        if let Some(next_pf) = prefetches.get(1) {
-            let next_seq = new_seq + to_fetch.len() as u64;
-            to_fetch.push((format!("{next_seq}.ts"), next_pf.clone()));
+    fn downloads(&self) -> Vec<(String, String)> {
+        let next_seq = self.segments.back().map_or(0, |s| s.seq + 1);
+        self.segments
+            .iter()
+            .map(|s| (format!("{}.ts", s.seq), s.url.clone()))
+            .chain(
+                self.upcoming
+                    .iter()
+                    .map(|url| (format!("{next_seq}.ts"), url.clone())),
+            )
+            .collect()
+    }
+
+    fn render(&self, public_base: &str, target_duration: u64) -> Bytes {
+        // Players reject segments longer than the advertised target duration.
+        let longest = self
+            .segments
+            .iter()
+            .filter_map(|s| s.extinf["#EXTINF:".len()..].split(',').next()?.parse().ok())
+            .fold(0.0, f64::max)
+            .round() as u64;
+        let mut out = format!(
+            "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:{}\n#EXT-X-MEDIA-SEQUENCE:{}\n#EXT-X-DISCONTINUITY-SEQUENCE:{}\n",
+            target_duration.max(longest),
+            self.segments.front().map_or(0, |s| s.seq),
+            self.discontinuity_seq,
+        );
+        for s in &self.segments {
+            if s.discontinuity {
+                out.push_str("#EXT-X-DISCONTINUITY\n");
+            }
+            out.push_str(&format!("{}\n{public_base}/seg/{}.ts\n", s.extinf, s.seq));
         }
+        Bytes::from(out)
     }
-
-    Some((Bytes::from(out), to_fetch))
 }
 
 async fn handle_playlist(State(state): State<Arc<ProxyState>>) -> Response {
@@ -449,10 +546,7 @@ async fn handle_playlist(State(state): State<Arc<ProxyState>>) -> Response {
         .into_response()
 }
 
-async fn handle_segment(
-    State(state): State<Arc<ProxyState>>,
-    Path(key): Path<String>,
-) -> Response {
+async fn handle_segment(State(state): State<Arc<ProxyState>>, Path(key): Path<String>) -> Response {
     state.seg_hits.fetch_add(1, Ordering::Relaxed);
     let buf = { state.segments.read().await.get(&key).cloned() };
     let Some(buf) = buf else {
@@ -502,23 +596,6 @@ async fn handle_segment(
         .into_response()
 }
 
-async fn handle_local_file(State(state): State<Arc<ProxyState>>) -> Response {
-    let Some((path, ct)) = &state.local_file else {
-        return (StatusCode::NOT_FOUND, "No local file configured").into_response();
-    };
-    match tokio::fs::read(path).await {
-        Ok(bytes) => (
-            [(
-                header::CONTENT_TYPE,
-                HeaderValue::from_str(ct).unwrap_or(HeaderValue::from_static("video/mp4")),
-            )],
-            bytes,
-        )
-            .into_response(),
-        Err(_) => (StatusCode::NOT_FOUND, "File unreadable").into_response(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -539,16 +616,22 @@ https://cdn/103.ts
 #EXT-X-TWITCH-PREFETCH:https://cdn/104.ts
 "#;
 
+    fn upstream() -> Url {
+        Url::parse("https://cdn/live/index.m3u8").unwrap()
+    }
+
+    fn render(timeline: &Timeline, target_duration: u64) -> String {
+        String::from_utf8(timeline.render("http://lan", target_duration).to_vec()).unwrap()
+    }
+
     #[test]
-    fn rewrites_and_promotes_prefetch() {
-        let (pl, segs) = rewrite_playlist(RAW, "http://192.168.0.15:8787", 2, 1, true).unwrap();
-        let text = String::from_utf8(pl.to_vec()).unwrap();
-        assert!(text.contains("#EXT-X-TARGETDURATION:1"));
-        assert!(text.contains("#EXT-X-MEDIA-SEQUENCE:102"));
-        assert!(text.contains("http://192.168.0.15:8787/seg/102.ts"));
-        assert!(text.contains("http://192.168.0.15:8787/seg/103.ts"));
-        assert!(text.contains("http://192.168.0.15:8787/seg/104.ts"));
-        assert_eq!(segs.len(), 3);
+    fn promotes_prefetch() {
+        let mut timeline = Timeline::default();
+        assert!(timeline.update(RAW, &upstream(), 2, true));
+        let text = render(&timeline, 1);
+        assert!(text.contains("#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:102\n"));
+        let keys: Vec<_> = timeline.downloads().into_iter().map(|(k, _)| k).collect();
+        assert_eq!(keys, ["102.ts", "103.ts", "104.ts"]);
     }
 
     #[test]
@@ -563,13 +646,53 @@ https://cdn/103.ts
         else {
             panic!("expected play command");
         };
-        let (pl, segs) =
-            rewrite_playlist(RAW, "http://lan:8787", window, target_duration, prefetch).unwrap();
-        let text = String::from_utf8(pl.to_vec()).unwrap();
-        assert!(text.contains("#EXT-X-TARGETDURATION:2"));
-        assert!(text.contains("#EXT-X-MEDIA-SEQUENCE:101"));
-        let keys: Vec<&str> = segs.iter().map(|(k, _)| k.as_str()).collect();
+        let mut timeline = Timeline::default();
+        timeline.update(RAW, &upstream(), window, prefetch);
+        assert!(render(&timeline, target_duration).contains("#EXT-X-MEDIA-SEQUENCE:101\n"));
+        let keys: Vec<_> = timeline.downloads().into_iter().map(|(k, _)| k).collect();
         assert_eq!(keys, ["101.ts", "102.ts", "103.ts"]);
-        assert!(!text.contains("104") && !segs.iter().any(|(_, u)| u.contains("104")));
+    }
+
+    #[test]
+    fn numbering_continues_across_upstream_sessions() {
+        let mut timeline = Timeline::default();
+        timeline.update(RAW, &upstream(), 3, false);
+        assert!(!timeline.update(RAW, &upstream(), 3, false));
+
+        // New sessions count from 0, and may use relative URLs.
+        timeline.start_session();
+        let restarted = "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:5.005,\nseg/0.ts\n";
+        assert!(timeline.update(restarted, &upstream(), 3, false));
+        assert_eq!(
+            timeline.downloads().last().unwrap(),
+            &("104.ts".into(), "https://cdn/live/seg/0.ts".into())
+        );
+        let text = render(&timeline, 2);
+        assert!(text.contains("#EXT-X-TARGETDURATION:5\n#EXT-X-MEDIA-SEQUENCE:102\n"));
+        assert!(text.contains("#EXT-X-DISCONTINUITY\n#EXTINF:5.005,\nhttp://lan/seg/104.ts\n"));
+
+        // Once that break scrolls out, the header has to count it.
+        let later =
+            "#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:2,\n1.ts\n#EXTINF:2,\n2.ts\n#EXTINF:2,\n3.ts\n";
+        timeline.update(later, &upstream(), 3, false);
+        assert!(render(&timeline, 2).contains("SEQUENCE:105\n#EXT-X-DISCONTINUITY-SEQUENCE:1\n"));
+    }
+
+    #[test]
+    fn plays_recordings_and_fmp4_directly() {
+        let live = "#EXTM3U\n#EXTINF:5.005,\nseg/9.ts\n";
+        assert!(matches!(
+            plan_media_playlist(upstream(), live),
+            HlsPlan::Proxy(_)
+        ));
+        for (extra, is_live) in [
+            ("#EXT-X-ENDLIST", false),
+            ("#EXT-X-MAP:URI=\"i.mp4\"", true),
+        ] {
+            assert_eq!(
+                plan_media_playlist(upstream(), &format!("{live}{extra}")),
+                HlsPlan::Direct { is_live }
+            );
+        }
     }
 }
