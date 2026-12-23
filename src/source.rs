@@ -90,12 +90,15 @@ impl SourceSpec {
                 .unwrap_or("")
                 .to_lowercase();
             let content_type = match ext.as_str() {
-                "mp4" | "m4v" => "video/mp4",
+                "mp4" | "m4v" | "mov" => "video/mp4",
                 "webm" => "video/webm",
                 "mkv" => "video/x-matroska",
                 "ts" => "video/mp2t",
-                "m3u8" => "application/x-mpegurl",
-                _ => "video/mp4",
+
+                "mp3" => "audio/mpeg",
+                "m4a" | "aac" => "audio/mp4",
+                // The site can name any path, and whatever is cast is readable on the LAN.
+                _ => bail!("Only video and audio files can be cast"),
             }
             .to_string();
             let title = p

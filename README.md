@@ -29,6 +29,7 @@ The site also works without `serve`: open it in a TV's own browser, choose **ope
 0cast play theo --keep          # Twitch channel; recasts if playback stalls
 0cast play https://example.com/live.m3u8
 0cast play ~/Movies/clip.mp4
+0cast play theo --low-latency   # closer to live; goes back to normal if the TV stalls
 0cast status
 0cast volume 0.35
 0cast stop

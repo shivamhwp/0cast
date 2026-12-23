@@ -15,7 +15,7 @@ use std::{
     net::SocketAddr,
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
     time::{Duration, Instant},
@@ -29,6 +29,8 @@ use tower_http::{
 use tracing::{debug, info, warn};
 use url::Url;
 
+/// Finished segments to list. Players start three segments behind the newest one.
+pub const SAFE_WINDOW: usize = 3;
 const MAX_CACHED_SEGS: usize = 24;
 /// Look the stream up again after this long without new video.
 const STALE_SECS: u64 = 15;
@@ -83,15 +85,22 @@ impl SegmentBuffer {
 /// A running proxy or file server. Dropping it stops the server and frees the port.
 pub struct Server {
     pub state: Option<Arc<ProxyState>>,
-    _tasks: JoinSet<()>,
+    tasks: JoinSet<()>,
+}
+
+impl Server {
+    /// Stop and wait for the port to be free, so the next cast can use it.
+    pub async fn stop(mut self) {
+        self.tasks.shutdown().await;
+    }
 }
 
 pub struct ProxyState {
     client: Client,
     public_base: String,
-    window: usize,
+    window: AtomicUsize,
     target_duration: u64,
-    promote_prefetch: bool,
+    promote_prefetch: AtomicBool,
     playlist: RwLock<Bytes>,
     segments: RwLock<HashMap<String, Arc<SegmentBuffer>>>,
     seg_order: RwLock<VecDeque<String>>,
@@ -109,6 +118,12 @@ impl ProxyState {
         }
         let now = self.start_instant.elapsed().as_millis() as u64;
         now.saturating_sub(last) < max_age_secs * 1000
+    }
+
+    /// Go back to a playlist with room to buffer, for a TV that can't keep up near the live edge.
+    pub fn use_safe_window(&self) {
+        self.window.store(SAFE_WINDOW, Ordering::Relaxed);
+        self.promote_prefetch.store(false, Ordering::Relaxed);
     }
 
     fn mark_live(&self) {
@@ -191,9 +206,9 @@ pub async fn start_hls_proxy(
     let state = Arc::new(ProxyState {
         client: client.clone(),
         public_base: cfg.public_base.trim_end_matches('/').to_string(),
-        window: cfg.window.max(1),
+        window: AtomicUsize::new(cfg.window.max(1)),
         target_duration: cfg.target_duration.max(1),
-        promote_prefetch: cfg.promote_prefetch,
+        promote_prefetch: AtomicBool::new(cfg.promote_prefetch),
         playlist: RwLock::new(Bytes::new()),
         segments: RwLock::new(HashMap::new()),
         seg_order: RwLock::new(VecDeque::new()),
@@ -214,7 +229,7 @@ pub async fn start_hls_proxy(
         if !state.playlist.read().await.is_empty() {
             return Ok(Server {
                 state: Some(state),
-                _tasks: tasks,
+                tasks,
             });
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
@@ -227,7 +242,7 @@ pub async fn start_file_server(path: PathBuf, bind_addr: SocketAddr) -> Result<S
     let app = Router::new().route_service("/file", ServeFile::new(path));
     Ok(Server {
         state: None,
-        _tasks: spawn_http_server(bind_addr, app).await?,
+        tasks: spawn_http_server(bind_addr, app).await?,
     })
 }
 
@@ -357,7 +372,9 @@ async fn prefetcher_loop(state: Arc<ProxyState>, spec: SourceSpec, mut upstream_
         let mut poll_ok = false;
         match fetch_playlist(&state.client, &upstream_url).await {
             Ok((base, body)) if !body.contains("#EXT-X-ENDLIST") => {
-                if timeline.update(&body, &base, state.window, state.promote_prefetch) {
+                let window = state.window.load(Ordering::Relaxed);
+                let prefetch = state.promote_prefetch.load(Ordering::Relaxed);
+                if timeline.update(&body, &base, window, prefetch) {
                     state.mark_live();
                 }
                 for (key, url) in timeline.downloads() {
@@ -395,6 +412,8 @@ async fn refresh_url(client: &Client, spec: &SourceSpec) -> Result<String> {
 
 struct Segment {
     seq: u64,
+    /// Number in the current upstream session, if it came from that one
+    upstream: Option<u64>,
     discontinuity: bool,
     extinf: String,
     url: String,
@@ -416,6 +435,9 @@ struct Timeline {
 impl Timeline {
     fn start_session(&mut self) {
         self.upstream_seq = None;
+        for segment in &mut self.segments {
+            segment.upstream = None;
+        }
     }
 
     /// Take over new segments from an upstream playlist. Returns whether there were any.
@@ -438,6 +460,7 @@ impl Timeline {
                 if let (Some(extinf), Ok(url)) = (extinf.take(), base.join(line)) {
                     listed.push(Segment {
                         seq,
+                        upstream: Some(seq),
                         discontinuity: std::mem::take(&mut discontinuity),
                         extinf: extinf.to_string(),
                         url: url.into(),
@@ -445,6 +468,10 @@ impl Timeline {
                 }
                 seq += 1;
             }
+        }
+        // A reconnect can land in the session we were already in: carry on where we left off.
+        if let (None, Some(newest)) = (self.upstream_seq, self.segments.back()) {
+            self.upstream_seq = listed.iter().find(|s| s.url == newest.url).map(|s| s.seq);
         }
         // Joining a session: start near the live edge, not at the oldest segment on offer.
         if self.upstream_seq.is_none() {
@@ -456,6 +483,7 @@ impl Timeline {
             if let Some(url) = prefetches.next() {
                 listed.push(Segment {
                     seq,
+                    upstream: Some(seq),
                     discontinuity,
                     extinf: "#EXTINF:2.000,live".to_string(),
                     url,
@@ -468,6 +496,14 @@ impl Timeline {
         for mut segment in listed {
             let upstream = segment.seq;
             if self.upstream_seq.is_some_and(|last| upstream <= last) {
+                // A prefetched segment's length was a guess until now.
+                let known = self
+                    .segments
+                    .iter_mut()
+                    .find(|s| s.upstream == Some(upstream));
+                if let Some(known) = known {
+                    known.extinf = segment.extinf;
+                }
                 continue;
             }
             if let Some(newest) = self.segments.back() {
@@ -657,6 +693,10 @@ https://cdn/103.ts
     fn numbering_continues_across_upstream_sessions() {
         let mut timeline = Timeline::default();
         timeline.update(RAW, &upstream(), 3, false);
+        assert!(!timeline.update(RAW, &upstream(), 3, false));
+
+        // Reconnecting to the same session adds nothing.
+        timeline.start_session();
         assert!(!timeline.update(RAW, &upstream(), 3, false));
 
         // New sessions count from 0, and may use relative URLs.

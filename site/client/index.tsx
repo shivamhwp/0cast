@@ -14,6 +14,7 @@ const STORAGE_THEME = "0cast_theme";
 const STORAGE_LOCAL_TV = "0cast_local_tv";
 const STORAGE_LOCAL_RECENT = "0cast_local_recent";
 const STORAGE_QUALITY = "0cast_quality";
+const STORAGE_LOW_LATENCY = "0cast_low_latency";
 const QUALITIES = ["best", "1080p", "720p", "480p"];
 
 type ThemeMode = "system" | "dark" | "light";
@@ -212,6 +213,8 @@ button.settings-row[data-active="true"] { background: var(--accent); }
 .btn[data-variant="destructive"] { border-color: color-mix(in oklab, var(--destructive) 40%, transparent); background: transparent; color: var(--destructive); }
 .btn[data-variant="destructive"]:hover { background: color-mix(in oklab, var(--destructive) 12%, transparent); }
 .btn[data-size="xs"] { height: 26px; padding: 0 8px; font-size: 12px; }
+.btn:focus-visible { box-shadow: var(--focus-ring); }
+button.settings-row:focus-visible { box-shadow: inset 0 0 0 2px var(--ring); }
 .w-full { width: 100%; }
 
 .dot { display: inline-block; width: 7px; height: 7px; flex: 0 0 auto; background: var(--muted-foreground); }
@@ -345,7 +348,7 @@ function TvReceiverPage() {
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const ytRef = useRef<HTMLIFrameElement>(null);
-  const lastSeekSeq = useRef<number>(0);
+  const lastSeekSeq = useRef<string>("");
   const hlsInstanceRef = useRef<{ destroy: () => void } | null>(null);
 
   // Register TV & send presence heartbeat every 12s so Macs/phones on the same Wi-Fi auto-discover it
@@ -432,7 +435,11 @@ function TvReceiverPage() {
 
     setHud(room.title);
     const t = setTimeout(() => setHud(""), 3000);
-    return () => clearTimeout(t);
+    return () => {
+      clearTimeout(t);
+      hlsInstanceRef.current?.destroy();
+      hlsInstanceRef.current = null;
+    };
   }, [room?.playSeq, room?.url, room?.kind, hlsReady]);
 
   useEffect(() => {
@@ -465,11 +472,11 @@ function TvReceiverPage() {
         );
       }
     }
-  }, [room?.paused, room?.muted, room?.kind, room?.url]);
+  }, [room?.paused, room?.muted, room?.kind, room?.url, hlsReady]);
 
   useEffect(() => {
-    if (!room || room.seekSeq === 0 || room.seekSeq === lastSeekSeq.current) return;
-    lastSeekSeq.current = room.seekSeq;
+    if (!room || room.seekSeq === 0 || `${code}:${room.seekSeq}` === lastSeekSeq.current) return;
+    lastSeekSeq.current = `${code}:${room.seekSeq}`;
     const delta = room.seekDelta;
     if (room.kind === "video" || room.kind === "hls") {
       const v = videoRef.current;
@@ -646,18 +653,23 @@ function RemoteCastPage() {
   const [localIp, setLocalIp] = useState<string>(() => window.localStorage.getItem(STORAGE_LOCAL_TV) || "");
   const [localRecent, setLocalRecent] = useState<string[]>(() => getLocalRecent());
   const [quality, setQuality] = useState<string>(() => window.localStorage.getItem(STORAGE_QUALITY) || "best");
+  const [lowLatency, setLowLatency] = useState<boolean>(() => window.localStorage.getItem(STORAGE_LOW_LATENCY) === "1");
   const localTv = agent.tvs.find((t) => t.ip === localIp);
   const session = agent.session;
+  // A paired TV was chosen by hand, so don't switch away from it
+  const pickedRoom = useRef(false);
   const sessionTv = session ? agent.tvs.find((t) => t.ip === session.tv)?.name || session.tv : "";
 
   useEffect(() => {
     // Nothing usable picked yet, or the picked TV got a new address and it's the only one here.
     const [first] = agent.tvs;
+    if (pickedRoom.current) return;
     const pairedOnline = discoveredTvs.some((t) => t.code === roomCode && t.online);
     if (first && !localTv && (localIp ? agent.tvs.length === 1 : !pairedOnline)) selectLocalTv(first.ip);
   }, [agent.tvs.map((t) => t.ip).join(","), localIp, roomCode]);
 
   function selectLocalTv(ip: string) {
+    pickedRoom.current = !ip;
     setLocalIp(ip);
     window.localStorage.setItem(STORAGE_LOCAL_TV, ip);
   }
@@ -744,7 +756,7 @@ function RemoteCastPage() {
     if (localTv && targetUrl) {
       setIsCasting(true);
       try {
-        await agent.play(targetUrl, localTv.ip, quality);
+        await agent.play(targetUrl, localTv.ip, quality, lowLatency);
         const recent = [targetUrl, ...localRecent.filter((u) => u !== targetUrl)].slice(0, 12);
         setLocalRecent(recent);
         window.localStorage.setItem(STORAGE_LOCAL_RECENT, JSON.stringify(recent));
@@ -803,7 +815,10 @@ function RemoteCastPage() {
   const origin = typeof window !== "undefined" ? window.location.origin : "https://0cast.lakebed.app";
   const tvUrl = roomCode ? `${origin}/?tv=1&code=${roomCode}` : `${origin}/?tv=1`;
   const isPlaying = Boolean(room && room.url && room.kind !== "idle");
-  const showLocal = Boolean(session) || Boolean(localIp);
+  const showLocal = Boolean(localIp) || (Boolean(session) && !isPlaying);
+  // Players the receiver can control from here
+  const canSeek = room?.kind === "video" || room?.kind === "hls";
+  const canPause = canSeek || room?.kind === "youtube";
   const castError = agent.error && !session ? agent.error : "";
   const activeTvMeta = discoveredTvs.find((t) => t.code === roomCode);
 
@@ -908,6 +923,21 @@ function RemoteCastPage() {
                               <option key={q} value={q}>{q}</option>
                             ))}
                           </select>
+                        ) : null}
+                        {localTv ? (
+                          <button
+                            type="button"
+                            className="btn"
+                            data-variant={lowLatency ? "default" : "outline"}
+                            aria-pressed={lowLatency}
+                            title="live streams play closer to real time. goes back to normal if the tv can't keep up."
+                            onClick={() => {
+                              setLowLatency(!lowLatency);
+                              window.localStorage.setItem(STORAGE_LOW_LATENCY, lowLatency ? "0" : "1");
+                            }}
+                          >
+                            low latency
+                          </button>
                         ) : null}
                       </div>
                       <button type="submit" className="btn" data-variant="default" disabled={isCasting}>
@@ -1088,7 +1118,7 @@ function RemoteCastPage() {
                   ) : null}
                 </div>
                 <div className="settings-group">
-                  {session ? (
+                  {showLocal && session ? (
                     <>
                       <div className="settings-row">
                         <div className="settings-row-text">
@@ -1097,6 +1127,7 @@ function RemoteCastPage() {
                           </div>
                           <div className="settings-row-desc mono">
                             <span className="value">{sessionTv}</span> · {clock(session.time)}
+                            {session.low_latency ? " · low latency" : ""}
                             {session.duration ? ` / ${clock(session.duration)}` : ""}
                           </div>
                         </div>
@@ -1161,6 +1192,7 @@ function RemoteCastPage() {
                           <div className="settings-row-desc mono value">{room.url}</div>
                         </div>
                         <div className="settings-row-control">
+                          {canSeek ? (
                           <button
                             type="button"
                             className="btn"
@@ -1169,6 +1201,8 @@ function RemoteCastPage() {
                           >
                             -15s
                           </button>
+                          ) : null}
+                          {canPause ? (
                           <button
                             type="button"
                             className="btn"
@@ -1177,6 +1211,8 @@ function RemoteCastPage() {
                           >
                             {room.paused ? "play" : "pause"}
                           </button>
+                          ) : null}
+                          {canSeek ? (
                           <button
                             type="button"
                             className="btn"
@@ -1185,6 +1221,7 @@ function RemoteCastPage() {
                           >
                             +15s
                           </button>
+                          ) : null}
                         </div>
                       </div>
                       <div className="settings-row">
@@ -1196,6 +1233,7 @@ function RemoteCastPage() {
                           </div>
                         </div>
                         <div className="settings-row-control">
+                          {canPause ? (
                           <button
                             type="button"
                             className="btn"
@@ -1204,6 +1242,7 @@ function RemoteCastPage() {
                           >
                             {room.muted ? "unmute" : "mute"}
                           </button>
+                          ) : null}
                           <button
                             type="button"
                             className="btn"

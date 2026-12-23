@@ -150,6 +150,8 @@ struct PlayRequest {
     source: String,
     tv: IpAddr,
     quality: Option<String>,
+    #[serde(default)]
+    low_latency: bool,
 }
 
 async fn play(State(agent): State<Arc<Agent>>, Json(req): Json<PlayRequest>) -> Response {
@@ -180,6 +182,7 @@ async fn play(State(agent): State<Arc<Agent>>, Json(req): Json<PlayRequest>) -> 
         tv: req.tv,
         quality: req.quality.unwrap_or_else(|| "best".into()),
         bind: agent.media_bind,
+        low_latency: req.low_latency,
         ..PlayOptions::new(req.tv)
     };
     let (commands, rx) = mpsc::channel(8);

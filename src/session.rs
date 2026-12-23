@@ -5,7 +5,7 @@ use crate::{
     proxy::{self, HlsPlan},
     source::{ResolvedSource, SourceSpec},
 };
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
@@ -21,6 +21,8 @@ pub const DEFAULT_MEDIA_BIND: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::
 /// Chromecast drops connections that stay silent for about 10 seconds.
 const TICK: Duration = Duration::from_secs(4);
 const STALL_LIMIT: Duration = Duration::from_secs(60);
+/// Close to live there's almost no buffer, so a pause this long means the TV can't keep up.
+const LOW_LATENCY_STALL_LIMIT: Duration = Duration::from_secs(8);
 const OFFLINE_LIMIT_SECS: u64 = 90;
 const UNREACHABLE_LIMIT: Duration = Duration::from_secs(300);
 
@@ -35,6 +37,8 @@ pub struct PlayOptions {
     pub window: usize,
     pub target_duration: u64,
     pub prefetch: bool,
+    /// Play as close to live as possible: overrides `window` and `prefetch`
+    pub low_latency: bool,
     pub direct: bool,
     /// Recast when playback stalls or drops
     pub keep: bool,
@@ -49,9 +53,10 @@ impl PlayOptions {
             quality: "best".into(),
             bind: DEFAULT_MEDIA_BIND,
             public_base: None,
-            window: 3,
+            window: proxy::SAFE_WINDOW,
             target_duration: 2,
             prefetch: false,
+            low_latency: false,
             direct: false,
             keep: true,
         }
@@ -66,6 +71,7 @@ pub struct Status {
     /// "STARTING", then the TV's own player state
     pub state: String,
     pub is_live: bool,
+    pub low_latency: bool,
     pub time: f64,
     pub duration: Option<f64>,
     pub volume: Option<f64>,
@@ -99,6 +105,8 @@ struct Media {
 
 struct Session {
     opts: PlayOptions,
+    spec: SourceSpec,
+    client: reqwest::Client,
     media: Media,
     server: Option<proxy::Server>,
     cc: CastClient,
@@ -128,16 +136,26 @@ pub async fn run(
         .with_context(|| format!("TV at {} isn't answering. Is it turned on?", opts.tv))?;
 
     let spec = SourceSpec::new(opts.source.clone(), opts.quality.clone());
-    let (media, server) = tokio::select! {
-        prepared = prepare(&opts, &spec, &client) => prepared?,
-        Some((_, reply)) = commands.recv() => {
-            let _ = reply.send(Ok(()));
-            return Ok(());
+    let (media, server) = {
+        let preparing = prepare(&opts, &spec, &client);
+        tokio::pin!(preparing);
+        loop {
+            tokio::select! {
+                prepared = &mut preparing => break prepared?,
+                Some((command, reply)) = commands.recv() => {
+                    if matches!(command, Command::Stop | Command::Release) {
+                        let _ = reply.send(Ok(()));
+                        return Ok(());
+                    }
+                    let _ = reply.send(Err(anyhow!("Still starting")));
+                }
+            }
         }
     };
     status.send_modify(|s| {
         s.title = media.title.clone();
         s.is_live = media.is_live;
+        s.low_latency = opts.low_latency && media.is_live && server.is_some();
     });
 
     // The TV may have hung up while a slow link was being resolved.
@@ -147,6 +165,8 @@ pub async fn run(
 
     let mut session = Session {
         opts,
+        spec,
+        client,
         media,
         server,
         cc,
@@ -154,40 +174,11 @@ pub async fn run(
         progress: (0.0, Instant::now()),
         last_contact: Instant::now(),
     };
-    session.load().await?;
-
-    if !session.opts.keep && session.server.is_none() {
-        return Ok(());
+    let result = session.follow(&mut commands).await;
+    if let Some(server) = session.server.take() {
+        server.stop().await;
     }
-
-    // The Mac has to stay awake to feed the TV. Ends with this process or session.
-    #[cfg(target_os = "macos")]
-    let _awake = tokio::process::Command::new("caffeinate")
-        .arg("-i")
-        .arg("-w")
-        .arg(std::process::id().to_string())
-        .kill_on_drop(true)
-        .spawn();
-
-    let mut tick = tokio::time::interval(TICK);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        tokio::select! {
-            Some((command, reply)) = commands.recv() => {
-                let done = matches!(command, Command::Stop | Command::Release);
-                let _ = reply.send(session.command(command).await);
-                if done {
-                    return Ok(());
-                }
-            }
-            _ = tick.tick() => {
-                if let Some(reason) = session.check().await? {
-                    info!("{reason}");
-                    return Ok(());
-                }
-            }
-        }
-    }
+    result
 }
 
 /// Resolve the source and start whatever server the TV needs to reach it.
@@ -215,9 +206,9 @@ async fn prepare(
                 let cfg = proxy::ProxyConfig {
                     bind_addr: opts.bind,
                     public_base: public_base.clone(),
-                    window: opts.window,
+                    window: if opts.low_latency { 1 } else { opts.window },
                     target_duration: opts.target_duration,
-                    promote_prefetch: opts.prefetch,
+                    promote_prefetch: opts.prefetch || opts.low_latency,
                 };
                 let server = proxy::start_hls_proxy(client.clone(), spec.clone(), url, cfg).await?;
                 let media = Media {
@@ -271,6 +262,44 @@ async fn prepare(
 }
 
 impl Session {
+    /// Start playing, then keep up with the TV and `commands` until it's over.
+    async fn follow(&mut self, commands: &mut CommandReceiver) -> Result<()> {
+        self.load().await?;
+
+        if !self.opts.keep && self.server.is_none() {
+            return Ok(());
+        }
+
+        // The Mac has to stay awake to feed the TV. Ends with this process or self.
+        #[cfg(target_os = "macos")]
+        let _awake = tokio::process::Command::new("caffeinate")
+            .arg("-i")
+            .arg("-w")
+            .arg(std::process::id().to_string())
+            .kill_on_drop(true)
+            .spawn();
+
+        let mut tick = tokio::time::interval(TICK);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                Some((command, reply)) = commands.recv() => {
+                    let done = matches!(command, Command::Stop | Command::Release);
+                    let _ = reply.send(self.command(command).await);
+                    if done {
+                        return Ok(());
+                    }
+                }
+                _ = tick.tick() => {
+                    if let Some(reason) = self.check().await? {
+                        info!("{reason}");
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+
     async fn load(&mut self) -> Result<()> {
         let transport = cast::ensure_media_receiver(&mut self.cc).await?;
         let m = &self.media;
@@ -293,6 +322,10 @@ impl Session {
         });
     }
 
+    fn is_ours(&self, ms: &MediaStatus) -> bool {
+        ms.content_id.as_deref().is_none_or(|c| c == self.media.url)
+    }
+
     /// The transport of the media player and what it's playing, if that is our cast.
     async fn our_media(&mut self) -> Result<Option<(String, MediaStatus)>> {
         let st = self.cc.get_receiver_status().await?;
@@ -303,7 +336,7 @@ impl Session {
             return Ok(None);
         }
         let ms = self.cc.get_media_status(&transport).await?;
-        Ok(ms.map(|ms| (transport, ms)))
+        Ok(ms.filter(|ms| self.is_ours(ms)).map(|ms| (transport, ms)))
     }
 
     async fn command(&mut self, command: Command) -> Result<()> {
@@ -343,8 +376,12 @@ impl Session {
     /// Close the TV's player, unless it's showing something that isn't ours.
     async fn stop_tv(&mut self) -> Result<()> {
         let st = self.cc.get_receiver_status().await?;
-        if st.app_id.as_deref() == Some(cast::APP_DEFAULT_MEDIA_RECEIVER) {
-            if let Some(sid) = st.session_id {
+        if st.app_id.as_deref() != Some(cast::APP_DEFAULT_MEDIA_RECEIVER) {
+            return Ok(());
+        }
+        if let (Some(sid), Some(transport)) = (st.session_id, st.transport_id) {
+            let playing = self.cc.get_media_status(&transport).await.unwrap_or(None);
+            if playing.is_none_or(|ms| self.is_ours(&ms)) {
                 self.cc.stop_app(&sid).await?;
             }
         }
@@ -395,19 +432,20 @@ impl Session {
         let mut problem = "playback stopped";
         if let (true, Some(transport)) = (player_open, st.transport_id) {
             if let Some(ms) = self.cc.get_media_status(&transport).await? {
-                self.publish(&ms);
-                let theirs = ms
-                    .content_id
-                    .as_deref()
-                    .is_some_and(|c| c != self.media.url);
-                if theirs || ms.idle_reason.as_deref() == Some("INTERRUPTED") {
+                if !self.is_ours(&ms) || ms.idle_reason.as_deref() == Some("INTERRUPTED") {
                     return Ok(Some("Someone cast something else".into()));
                 }
+                self.publish(&ms);
                 if ms.is_active() {
                     if ms.current_time != self.progress.0 || ms.player_state == "PAUSED" {
                         self.progress = (ms.current_time, Instant::now());
                     }
-                    if self.progress.1.elapsed() < STALL_LIMIT {
+                    let limit = if self.status.borrow().low_latency {
+                        LOW_LATENCY_STALL_LIMIT
+                    } else {
+                        STALL_LIMIT
+                    };
+                    if self.progress.1.elapsed() < limit {
                         self.log_ok(&ms);
                         return Ok(None);
                     }
@@ -424,10 +462,20 @@ impl Session {
             }
         }
 
-        if !self.opts.keep {
+        if self.status.borrow().low_latency {
+            warn!("Low latency: {problem}; going back to a safe buffer");
+            if let Some(proxy) = self.server.as_ref().and_then(|s| s.state.as_ref()) {
+                proxy.use_safe_window();
+            }
+            self.status.send_modify(|s| s.low_latency = false);
+        } else if !self.opts.keep {
             return Ok(Some(format!("Ended: {problem}")));
         }
         warn!("Recasting: {problem}");
+        // Links the TV loads itself can expire, so look them up again.
+        if self.server.is_none() {
+            (self.media, self.server) = prepare(&self.opts, &self.spec, &self.client).await?;
+        }
         self.load().await?;
         Ok(None)
     }

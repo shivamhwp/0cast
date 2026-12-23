@@ -82,6 +82,9 @@ enum Commands {
         /// Promote Twitch #EXT-X-TWITCH-PREFETCH entries to regular segments (experimental)
         #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
         prefetch: bool,
+        /// Play as close to live as possible; falls back to a safe buffer if the TV stalls
+        #[arg(long, default_value_t = false, conflicts_with_all = ["window", "prefetch", "direct"])]
+        low_latency: bool,
         /// Bypass local proxy and cast the upstream URL directly to the TV
         #[arg(long, default_value_t = false)]
         direct: bool,
@@ -183,6 +186,7 @@ async fn main() -> Result<()> {
             window,
             target_duration,
             prefetch,
+            low_latency,
             direct,
             keep,
         } => {
@@ -196,6 +200,7 @@ async fn main() -> Result<()> {
                 window,
                 target_duration,
                 prefetch,
+                low_latency,
                 direct,
                 keep,
             })

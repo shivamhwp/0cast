@@ -16,6 +16,7 @@ export interface AgentSession {
   tv: string;
   state: string;
   is_live: boolean;
+  low_latency?: boolean;
   time: number;
   duration: number | null;
   volume: number | null;
@@ -104,8 +105,8 @@ export function useAgent() {
     async scan() {
       setState(await request("/api/scan"));
     },
-    async play(source: string, tv: string, quality: string) {
-      await request("/api/play", { source, tv, quality });
+    async play(source: string, tv: string, quality: string, lowLatency: boolean) {
+      await request("/api/play", { source, tv, quality, low_latency: lowLatency });
       await refresh();
     },
     async control(command: AgentCommand) {
