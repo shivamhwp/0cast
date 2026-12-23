@@ -585,6 +585,15 @@ pub async fn find_tv(wanted: Option<&str>) -> Result<IpAddr> {
     }
 }
 
+/// Open the media player if nothing is on the TV, returning the new session's id.
+pub async fn open_player_if_idle(cc: &mut CastClient) -> Result<Option<String>> {
+    let st = cc.get_receiver_status().await?;
+    if st.app_id.is_some() && !st.idle_screen {
+        return Ok(None);
+    }
+    Ok(cc.launch_app(APP_DEFAULT_MEDIA_RECEIVER).await?.session_id)
+}
+
 pub async fn ensure_media_receiver(cc: &mut CastClient) -> Result<String> {
     let st = cc.get_receiver_status().await?;
     if st.app_id.as_deref() == Some(APP_DEFAULT_MEDIA_RECEIVER) {

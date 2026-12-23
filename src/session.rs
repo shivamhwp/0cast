@@ -13,7 +13,10 @@ use std::{
     sync::atomic::Ordering,
     time::{Duration, Instant},
 };
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::{
+    sync::{mpsc, oneshot, watch},
+    time::timeout,
+};
 use tracing::{debug, info, warn};
 
 pub const DEFAULT_MEDIA_BIND: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8787);
@@ -111,6 +114,8 @@ struct Session {
     server: Option<proxy::Server>,
     cc: CastClient,
     status: watch::Sender<Status>,
+    /// Left low latency, but the TV hasn't loaded the playlist yet
+    reload_pending: bool,
     /// Last playback position and when it moved
     progress: (f64, Instant),
     last_contact: Instant,
@@ -129,33 +134,75 @@ pub async fn run(
         .user_agent("Mozilla/5.0")
         .build()?;
 
-    // Check the TV first: it is the usual thing that's missing, and this is quick.
-    let connect = CastClient::connect(opts.tv, opts.port);
-    let mut cc = connect
+    let mut cc = CastClient::connect(opts.tv, opts.port)
         .await
         .with_context(|| format!("TV at {} isn't answering. Is it turned on?", opts.tv))?;
-
     let spec = SourceSpec::new(opts.source.clone(), opts.quality.clone());
-    let (media, server) = {
+
+    // Opening the TV's player takes seconds, so look the stream up meanwhile.
+    let preparing = async {
         let preparing = prepare(&opts, &spec, &client);
         tokio::pin!(preparing);
         loop {
             tokio::select! {
-                prepared = &mut preparing => break prepared?,
+                prepared = &mut preparing => return prepared.map(Some),
                 Some((command, reply)) = commands.recv() => {
                     if matches!(command, Command::Stop | Command::Release) {
                         let _ = reply.send(Ok(()));
-                        return Ok(());
+                        return Ok(None);
                     }
                     let _ = reply.send(Err(anyhow!("Still starting")));
                 }
             }
         }
     };
+    let mut opened = None;
+    let prepared = {
+        let opening = cast::open_player_if_idle(&mut cc);
+        tokio::pin!(preparing, opening);
+        let mut waiting = true;
+        let prepared = loop {
+            tokio::select! {
+                prepared = &mut preparing => break prepared,
+                result = &mut opening, if waiting => {
+                    opened = result.unwrap_or(None);
+                    waiting = false;
+                }
+            }
+        };
+        if waiting {
+            // With nothing to play, only wait long enough to close the player again.
+            let limit = if matches!(prepared, Ok(Some(_))) {
+                30
+            } else {
+                5
+            };
+            if let Ok(result) = timeout(Duration::from_secs(limit), opening).await {
+                opened = result.unwrap_or(None);
+            }
+        }
+        prepared
+    };
+    let (media, server) = match prepared {
+        Ok(Some(prepared)) => prepared,
+        other => {
+            // Don't leave the empty player on the TV, or close one that isn't ours.
+            if let Some(sid) = opened {
+                let _ = timeout(Duration::from_secs(3), async {
+                    if cc.get_receiver_status().await?.session_id.as_ref() == Some(&sid) {
+                        cc.stop_app(&sid).await?;
+                    }
+                    anyhow::Ok(())
+                })
+                .await;
+            }
+            return other.map(|_| ());
+        }
+    };
     status.send_modify(|s| {
         s.title = media.title.clone();
         s.is_live = media.is_live;
-        s.low_latency = opts.low_latency && media.is_live && server.is_some();
+        s.low_latency = opts.low_latency && server.as_ref().is_some_and(|s| s.state.is_some());
     });
 
     // The TV may have hung up while a slow link was being resolved.
@@ -171,6 +218,7 @@ pub async fn run(
         server,
         cc,
         status,
+        reload_pending: false,
         progress: (0.0, Instant::now()),
         last_contact: Instant::now(),
     };
@@ -211,9 +259,14 @@ async fn prepare(
                     promote_prefetch: opts.prefetch || opts.low_latency,
                 };
                 let server = proxy::start_hls_proxy(client.clone(), spec.clone(), url, cfg).await?;
+                let (url, content_type) = if opts.low_latency && proxy::can_stream().await {
+                    (format!("{public_base}/live.mp4"), "video/mp4".into())
+                } else {
+                    (format!("{public_base}/live.m3u8"), hls)
+                };
                 let media = Media {
-                    url: format!("{public_base}/live.m3u8"),
-                    content_type: hls,
+                    url,
+                    content_type,
                     title,
                     is_live: true,
                 };
@@ -264,7 +317,14 @@ async fn prepare(
 impl Session {
     /// Start playing, then keep up with the TV and `commands` until it's over.
     async fn follow(&mut self, commands: &mut CommandReceiver) -> Result<()> {
-        self.load().await?;
+        if let Err(e) = self.load().await {
+            if !self.leave_low_latency(&format!("{e:#}")) {
+                return Err(e);
+            }
+            // The connection itself may be what failed.
+            self.cc = CastClient::connect(self.opts.tv, self.opts.port).await?;
+            self.load().await?;
+        }
 
         if !self.opts.keep && self.server.is_none() {
             return Ok(());
@@ -308,6 +368,7 @@ impl Session {
             .load_media(&transport, &m.url, &m.content_type, &m.title, m.is_live)
             .await?;
         info!("Casting {} to {} ({})", m.title, self.opts.tv, m.url);
+        self.reload_pending = false;
         self.progress = (ms.current_time, Instant::now());
         self.publish(&ms);
         Ok(())
@@ -322,8 +383,27 @@ impl Session {
         });
     }
 
+    /// Switch to the normal playlist if this cast was in low latency. The caller reloads.
+    fn leave_low_latency(&mut self, problem: &str) -> bool {
+        if !self.status.borrow().low_latency {
+            return false;
+        }
+        warn!("Low latency: {problem}; going back to a safe buffer");
+        if let Some(proxy) = self.server.as_ref().and_then(|s| s.state.as_ref()) {
+            proxy.use_safe_window();
+        }
+        self.media.url = self.media.url.replace("/live.mp4", "/live.m3u8");
+        self.media.content_type = "application/x-mpegurl".into();
+        self.status.send_modify(|s| s.low_latency = false);
+        self.reload_pending = true;
+        true
+    }
+
     fn is_ours(&self, ms: &MediaStatus) -> bool {
-        ms.content_id.as_deref().is_none_or(|c| c == self.media.url)
+        ms.content_id.as_deref().is_none_or(|c| {
+            c == self.media.url
+                || (self.reload_pending && c == self.media.url.replace("/live.m3u8", "/live.mp4"))
+        })
     }
 
     /// The transport of the media player and what it's playing, if that is our cast.
@@ -436,7 +516,9 @@ impl Session {
                     return Ok(Some("Someone cast something else".into()));
                 }
                 self.publish(&ms);
-                if ms.is_active() {
+                if self.reload_pending {
+                    problem = "playlist not loaded yet";
+                } else if ms.is_active() {
                     if ms.current_time != self.progress.0 || ms.player_state == "PAUSED" {
                         self.progress = (ms.current_time, Instant::now());
                     }
@@ -462,13 +544,8 @@ impl Session {
             }
         }
 
-        if self.status.borrow().low_latency {
-            warn!("Low latency: {problem}; going back to a safe buffer");
-            if let Some(proxy) = self.server.as_ref().and_then(|s| s.state.as_ref()) {
-                proxy.use_safe_window();
-            }
-            self.status.send_modify(|s| s.low_latency = false);
-        } else if !self.opts.keep {
+        let reload = self.leave_low_latency(problem) || self.reload_pending;
+        if !reload && !self.opts.keep {
             return Ok(Some(format!("Ended: {problem}")));
         }
         warn!("Recasting: {problem}");

@@ -1,6 +1,7 @@
 use crate::source::{pick_variant, ResolvedSource, SourceSpec};
 use anyhow::{bail, Context, Result};
 use axum::{
+    body::Body,
     extract::{Path, State},
     http::{header, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
@@ -14,6 +15,7 @@ use std::{
     collections::{HashMap, VecDeque},
     net::SocketAddr,
     path::PathBuf,
+    process::Stdio,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc,
@@ -22,6 +24,10 @@ use std::{
 };
 use tokio::sync::{Notify, RwLock};
 use tokio::task::JoinSet;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::{ChildStdin, Command},
+};
 use tower_http::{
     cors::{Any, CorsLayer},
     services::ServeFile,
@@ -104,6 +110,8 @@ pub struct ProxyState {
     playlist: RwLock<Bytes>,
     segments: RwLock<HashMap<String, Arc<SegmentBuffer>>>,
     seg_order: RwLock<VecDeque<String>>,
+    /// Number of the newest segment, usually one Twitch is still making
+    newest_seq: AtomicU64,
     last_live_ms: AtomicU64,
     start_instant: Instant,
     pub m3u8_hits: AtomicU64,
@@ -212,6 +220,7 @@ pub async fn start_hls_proxy(
         playlist: RwLock::new(Bytes::new()),
         segments: RwLock::new(HashMap::new()),
         seg_order: RwLock::new(VecDeque::new()),
+        newest_seq: AtomicU64::new(0),
         last_live_ms: AtomicU64::new(0),
         start_instant: Instant::now(),
         m3u8_hits: AtomicU64::new(0),
@@ -221,18 +230,19 @@ pub async fn start_hls_proxy(
     let app = Router::new()
         .route("/live.m3u8", get(handle_playlist))
         .route("/seg/{key}", get(handle_segment))
+        .route("/live.mp4", get(handle_live_mp4))
         .with_state(state.clone());
     let mut tasks = spawn_http_server(cfg.bind_addr, app).await?;
     tasks.spawn(prefetcher_loop(state.clone(), spec, initial_playlist_url));
 
-    for _ in 0..60 {
+    for _ in 0..450 {
         if !state.playlist.read().await.is_empty() {
             return Ok(Server {
                 state: Some(state),
                 tasks,
             });
         }
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
     bail!("The stream did not send any video")
 }
@@ -376,6 +386,9 @@ async fn prefetcher_loop(state: Arc<ProxyState>, spec: SourceSpec, mut upstream_
                 let prefetch = state.promote_prefetch.load(Ordering::Relaxed);
                 if timeline.update(&body, &base, window, prefetch) {
                     state.mark_live();
+                }
+                if let Some(newest) = timeline.newest_seq() {
+                    state.newest_seq.store(newest, Ordering::Release);
                 }
                 for (key, url) in timeline.downloads() {
                     state.ensure_segment(key, url).await;
@@ -523,6 +536,11 @@ impl Timeline {
         added
     }
 
+    fn newest_seq(&self) -> Option<u64> {
+        let listed = self.segments.back()?.seq;
+        Some(listed + u64::from(self.upcoming.is_some()))
+    }
+
     fn downloads(&self) -> Vec<(String, String)> {
         let next_seq = self.segments.back().map_or(0, |s| s.seq + 1);
         self.segments
@@ -580,6 +598,104 @@ async fn handle_playlist(State(state): State<Arc<ProxyState>>) -> Response {
         data,
     )
         .into_response()
+}
+
+/// Whether `/live.mp4` can work: it needs ffmpeg to repackage the stream.
+pub async fn can_stream() -> bool {
+    let check = Command::new("ffmpeg")
+        .arg("-version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await;
+    check.is_ok_and(|s| s.success())
+}
+
+/// The stream as one endless MP4, passed on while Twitch is still encoding it. Playlists make
+/// the TV wait for whole segments, several of them.
+async fn handle_live_mp4(State(state): State<Arc<ProxyState>>) -> Response {
+    // Copies the video as is. The delta threshold closes the jump in timestamps after an ad.
+    let args = "-v error -fflags nobuffer -probesize 200000 -analyzeduration 500000 \
+        -dts_delta_threshold 1 -f mpegts -i pipe:0 -map 0:v:0 -map 0:a:0? -c copy \
+        -bsf:a aac_adtstoasc -f mp4 -movflags empty_moov+default_base_moof+frag_keyframe \
+        -frag_duration 100000 -flush_packets 1 pipe:1";
+    let ffmpeg = Command::new("ffmpeg")
+        .args(args.split_whitespace())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn();
+    let Ok(mut ffmpeg) = ffmpeg else {
+        return (StatusCode::NOT_IMPLEMENTED, "ffmpeg is missing").into_response();
+    };
+    let (Some(input), Some(output)) = (ffmpeg.stdin.take(), ffmpeg.stdout.take()) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let mut feeder = JoinSet::new();
+    feeder.spawn(feed_live(state, input));
+
+    // Everything lives in the stream, so ffmpeg and the feeder end when the TV hangs up.
+    let body = futures_util::stream::unfold(
+        (output, ffmpeg, feeder),
+        |(mut output, ffmpeg, feeder)| async move {
+            let mut chunk = bytes::BytesMut::with_capacity(64 * 1024);
+            match output.read_buf(&mut chunk).await {
+                Ok(0) => None,
+                read => Some((read.map(|_| chunk.freeze()), (output, ffmpeg, feeder))),
+            }
+        },
+    );
+    (
+        [
+            (header::CONTENT_TYPE, "video/mp4"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        Body::from_stream(body),
+    )
+        .into_response()
+}
+
+/// Write segments to `out` as their bytes arrive, starting with the newest. A download that
+/// breaks off is a short glitch: waiting to know it's whole would cost a segment of delay.
+async fn feed_live(state: Arc<ProxyState>, mut out: ChildStdin) {
+    let mut seq = state.newest_seq.load(Ordering::Acquire);
+    loop {
+        // Too far behind to be live: drop what was missed.
+        let newest = state.newest_seq.load(Ordering::Acquire);
+        if newest >= seq + 2 {
+            seq = newest;
+        }
+        let segment = state
+            .segments
+            .read()
+            .await
+            .get(&format!("{seq}.ts"))
+            .cloned();
+        let Some(segment) = segment else {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            continue;
+        };
+        state.seg_hits.fetch_add(1, Ordering::Relaxed);
+        let mut sent = 0;
+        loop {
+            // Read before the chunks, so the last ones can't slip in between.
+            let done = segment.done.load(Ordering::Acquire);
+            let chunks = segment.chunks.read().await[sent..].to_vec();
+            sent += chunks.len();
+            for chunk in chunks {
+                if out.write_all(&chunk).await.is_err() {
+                    return;
+                }
+            }
+            if done {
+                break;
+            }
+            let _ =
+                tokio::time::timeout(Duration::from_millis(50), segment.notify.notified()).await;
+        }
+        seq += 1;
+    }
 }
 
 async fn handle_segment(State(state): State<Arc<ProxyState>>, Path(key): Path<String>) -> Response {
