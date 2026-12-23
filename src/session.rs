@@ -13,7 +13,10 @@ use std::{
     sync::atomic::Ordering,
     time::{Duration, Instant},
 };
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::{
+    sync::{mpsc, oneshot, watch},
+    time::timeout,
+};
 use tracing::{debug, info, warn};
 
 pub const DEFAULT_MEDIA_BIND: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8787);
@@ -111,6 +114,8 @@ struct Session {
     server: Option<proxy::Server>,
     cc: CastClient,
     status: watch::Sender<Status>,
+    /// Left low latency, but the TV hasn't loaded the playlist yet
+    reload_pending: bool,
     /// Last playback position and when it moved
     progress: (f64, Instant),
     last_contact: Instant,
@@ -151,15 +156,45 @@ pub async fn run(
             }
         }
     };
-    let (opened, prepared) = tokio::join!(cast::ensure_media_receiver(&mut cc), preparing);
+    let mut opened = None;
+    let prepared = {
+        let opening = cast::open_player_if_idle(&mut cc);
+        tokio::pin!(preparing, opening);
+        let mut waiting = true;
+        let prepared = loop {
+            tokio::select! {
+                prepared = &mut preparing => break prepared,
+                result = &mut opening, if waiting => {
+                    opened = result.unwrap_or(None);
+                    waiting = false;
+                }
+            }
+        };
+        if waiting {
+            // With nothing to play, only wait long enough to close the player again.
+            let limit = if matches!(prepared, Ok(Some(_))) {
+                30
+            } else {
+                5
+            };
+            if let Ok(result) = timeout(Duration::from_secs(limit), opening).await {
+                opened = result.unwrap_or(None);
+            }
+        }
+        prepared
+    };
     let (media, server) = match prepared {
         Ok(Some(prepared)) => prepared,
         other => {
-            // Nothing to play after all: don't leave an empty player on the TV.
-            if opened.is_ok() {
-                if let Some(sid) = cc.get_receiver_status().await?.session_id {
-                    let _ = cc.stop_app(&sid).await;
-                }
+            // Don't leave the empty player on the TV, or close one that isn't ours.
+            if let Some(sid) = opened {
+                let _ = timeout(Duration::from_secs(3), async {
+                    if cc.get_receiver_status().await?.session_id.as_ref() == Some(&sid) {
+                        cc.stop_app(&sid).await?;
+                    }
+                    anyhow::Ok(())
+                })
+                .await;
             }
             return other.map(|_| ());
         }
@@ -183,6 +218,7 @@ pub async fn run(
         server,
         cc,
         status,
+        reload_pending: false,
         progress: (0.0, Instant::now()),
         last_contact: Instant::now(),
     };
@@ -285,6 +321,8 @@ impl Session {
             if !self.leave_low_latency(&format!("{e:#}")) {
                 return Err(e);
             }
+            // The connection itself may be what failed.
+            self.cc = CastClient::connect(self.opts.tv, self.opts.port).await?;
             self.load().await?;
         }
 
@@ -330,6 +368,7 @@ impl Session {
             .load_media(&transport, &m.url, &m.content_type, &m.title, m.is_live)
             .await?;
         info!("Casting {} to {} ({})", m.title, self.opts.tv, m.url);
+        self.reload_pending = false;
         self.progress = (ms.current_time, Instant::now());
         self.publish(&ms);
         Ok(())
@@ -356,11 +395,15 @@ impl Session {
         self.media.url = self.media.url.replace("/live.mp4", "/live.m3u8");
         self.media.content_type = "application/x-mpegurl".into();
         self.status.send_modify(|s| s.low_latency = false);
+        self.reload_pending = true;
         true
     }
 
     fn is_ours(&self, ms: &MediaStatus) -> bool {
-        ms.content_id.as_deref().is_none_or(|c| c == self.media.url)
+        ms.content_id.as_deref().is_none_or(|c| {
+            c == self.media.url
+                || (self.reload_pending && c == self.media.url.replace("/live.m3u8", "/live.mp4"))
+        })
     }
 
     /// The transport of the media player and what it's playing, if that is our cast.
@@ -473,7 +516,9 @@ impl Session {
                     return Ok(Some("Someone cast something else".into()));
                 }
                 self.publish(&ms);
-                if ms.is_active() {
+                if self.reload_pending {
+                    problem = "playlist not loaded yet";
+                } else if ms.is_active() {
                     if ms.current_time != self.progress.0 || ms.player_state == "PAUSED" {
                         self.progress = (ms.current_time, Instant::now());
                     }
@@ -499,7 +544,8 @@ impl Session {
             }
         }
 
-        if !self.leave_low_latency(problem) && !self.opts.keep {
+        let reload = self.leave_low_latency(problem) || self.reload_pending;
+        if !reload && !self.opts.keep {
             return Ok(Some(format!("Ended: {problem}")));
         }
         warn!("Recasting: {problem}");

@@ -656,7 +656,8 @@ async fn handle_live_mp4(State(state): State<Arc<ProxyState>>) -> Response {
         .into_response()
 }
 
-/// Write segments to `out` as their bytes arrive, starting with the newest.
+/// Write segments to `out` as their bytes arrive, starting with the newest. A download that
+/// breaks off is a short glitch: waiting to know it's whole would cost a segment of delay.
 async fn feed_live(state: Arc<ProxyState>, mut out: ChildStdin) {
     let mut seq = state.newest_seq.load(Ordering::Acquire);
     loop {
