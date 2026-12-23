@@ -40,6 +40,7 @@ With one TV on the network there is nothing else to set. With several, add `--tv
 ## How it works
 
 - **Twitch:** resolved natively, without streamlink. A local HLS proxy downloads each segment ahead of time and serves it with a `Content-Length`, which Android TV needs. If Twitch drops the session, the proxy opens a new one and keeps the playlist numbering going so the TV doesn't notice.
+- **Low latency:** `--low-latency` sends the stream as one continuous MP4, passed on while Twitch is still encoding it, instead of a playlist the TV has to buffer several segments of. Needs `ffmpeg`; the video isn't re-encoded. If the TV stalls or refuses it, 0cast goes back to the playlist.
 - **Other live HLS:** goes through the same proxy. Recordings, encrypted streams and fMP4 are loaded by the TV itself, so the host has to allow that (CORS).
 - **Playback:** a native Cast v2 client watches the TV. It steps aside when someone opens another app or stops playback, and closes the player when the stream ends.
 

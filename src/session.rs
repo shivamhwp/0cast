@@ -129,33 +129,45 @@ pub async fn run(
         .user_agent("Mozilla/5.0")
         .build()?;
 
-    // Check the TV first: it is the usual thing that's missing, and this is quick.
-    let connect = CastClient::connect(opts.tv, opts.port);
-    let mut cc = connect
+    let mut cc = CastClient::connect(opts.tv, opts.port)
         .await
         .with_context(|| format!("TV at {} isn't answering. Is it turned on?", opts.tv))?;
-
     let spec = SourceSpec::new(opts.source.clone(), opts.quality.clone());
-    let (media, server) = {
+
+    // Opening the TV's player takes seconds, so look the stream up meanwhile.
+    let preparing = async {
         let preparing = prepare(&opts, &spec, &client);
         tokio::pin!(preparing);
         loop {
             tokio::select! {
-                prepared = &mut preparing => break prepared?,
+                prepared = &mut preparing => return prepared.map(Some),
                 Some((command, reply)) = commands.recv() => {
                     if matches!(command, Command::Stop | Command::Release) {
                         let _ = reply.send(Ok(()));
-                        return Ok(());
+                        return Ok(None);
                     }
                     let _ = reply.send(Err(anyhow!("Still starting")));
                 }
             }
         }
     };
+    let (opened, prepared) = tokio::join!(cast::ensure_media_receiver(&mut cc), preparing);
+    let (media, server) = match prepared {
+        Ok(Some(prepared)) => prepared,
+        other => {
+            // Nothing to play after all: don't leave an empty player on the TV.
+            if opened.is_ok() {
+                if let Some(sid) = cc.get_receiver_status().await?.session_id {
+                    let _ = cc.stop_app(&sid).await;
+                }
+            }
+            return other.map(|_| ());
+        }
+    };
     status.send_modify(|s| {
         s.title = media.title.clone();
         s.is_live = media.is_live;
-        s.low_latency = opts.low_latency && media.is_live && server.is_some();
+        s.low_latency = opts.low_latency && server.as_ref().is_some_and(|s| s.state.is_some());
     });
 
     // The TV may have hung up while a slow link was being resolved.
@@ -211,9 +223,14 @@ async fn prepare(
                     promote_prefetch: opts.prefetch || opts.low_latency,
                 };
                 let server = proxy::start_hls_proxy(client.clone(), spec.clone(), url, cfg).await?;
+                let (url, content_type) = if opts.low_latency && proxy::can_stream().await {
+                    (format!("{public_base}/live.mp4"), "video/mp4".into())
+                } else {
+                    (format!("{public_base}/live.m3u8"), hls)
+                };
                 let media = Media {
-                    url: format!("{public_base}/live.m3u8"),
-                    content_type: hls,
+                    url,
+                    content_type,
                     title,
                     is_live: true,
                 };
@@ -264,7 +281,12 @@ async fn prepare(
 impl Session {
     /// Start playing, then keep up with the TV and `commands` until it's over.
     async fn follow(&mut self, commands: &mut CommandReceiver) -> Result<()> {
-        self.load().await?;
+        if let Err(e) = self.load().await {
+            if !self.leave_low_latency(&format!("{e:#}")) {
+                return Err(e);
+            }
+            self.load().await?;
+        }
 
         if !self.opts.keep && self.server.is_none() {
             return Ok(());
@@ -320,6 +342,21 @@ impl Session {
             // Updates after the first can leave the duration out.
             s.duration = ms.duration.or(s.duration);
         });
+    }
+
+    /// Switch to the normal playlist if this cast was in low latency. The caller reloads.
+    fn leave_low_latency(&mut self, problem: &str) -> bool {
+        if !self.status.borrow().low_latency {
+            return false;
+        }
+        warn!("Low latency: {problem}; going back to a safe buffer");
+        if let Some(proxy) = self.server.as_ref().and_then(|s| s.state.as_ref()) {
+            proxy.use_safe_window();
+        }
+        self.media.url = self.media.url.replace("/live.mp4", "/live.m3u8");
+        self.media.content_type = "application/x-mpegurl".into();
+        self.status.send_modify(|s| s.low_latency = false);
+        true
     }
 
     fn is_ours(&self, ms: &MediaStatus) -> bool {
@@ -462,13 +499,7 @@ impl Session {
             }
         }
 
-        if self.status.borrow().low_latency {
-            warn!("Low latency: {problem}; going back to a safe buffer");
-            if let Some(proxy) = self.server.as_ref().and_then(|s| s.state.as_ref()) {
-                proxy.use_safe_window();
-            }
-            self.status.send_modify(|s| s.low_latency = false);
-        } else if !self.opts.keep {
+        if !self.leave_low_latency(problem) && !self.opts.keep {
             return Ok(Some(format!("Ended: {problem}")));
         }
         warn!("Recasting: {problem}");
