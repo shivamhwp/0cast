@@ -1,4 +1,6 @@
 use anyhow::{anyhow, bail, Context, Result};
+use bytes::{Buf, BytesMut};
+use futures_util::StreamExt;
 use prost::Message;
 use rustls::{
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
@@ -6,11 +8,15 @@ use rustls::{
     ClientConfig, DigitallySignedStruct, Error as TlsError, SignatureScheme,
 };
 use serde_json::{json, Value};
-use std::{sync::Arc, time::Duration};
+use std::{
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
-    time::timeout,
+    time::{timeout, timeout_at, Instant},
 };
 use tokio_rustls::{client::TlsStream, TlsConnector};
 use tracing::debug;
@@ -96,6 +102,8 @@ pub struct ReceiverStatus {
     pub status_text: Option<String>,
     pub volume_level: Option<f64>,
     pub muted: Option<bool>,
+    /// The TV is on its idle screen (ambient/backdrop), not in a real app
+    pub idle_screen: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -104,16 +112,21 @@ pub struct MediaStatus {
     pub current_time: f64,
     pub title: Option<String>,
     pub idle_reason: Option<String>,
+    pub content_id: Option<String>,
+    pub duration: Option<f64>,
+    pub media_session_id: Option<i64>,
 }
 
 pub struct CastClient {
     stream: TlsStream<TcpStream>,
+    /// Bytes read so far. A read that times out mid-frame resumes here instead of losing its place.
+    buf: BytesMut,
     req_id: u64,
     connected_transports: Vec<String>,
 }
 
 impl CastClient {
-    pub async fn connect(host: &str, port: u16) -> Result<Self> {
+    pub async fn connect(host: IpAddr, port: u16) -> Result<Self> {
         #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let cfg = ClientConfig::builder_with_provider(provider)
@@ -130,8 +143,7 @@ impl CastClient {
             .context("TCP connect failed")?;
         let _ = tcp.set_nodelay(true);
 
-        let server_name = ServerName::try_from(host.to_string())
-            .unwrap_or_else(|_| ServerName::try_from("chromecast.local").unwrap());
+        let server_name = ServerName::from(host);
         let stream = timeout(Duration::from_secs(8), connector.connect(server_name, tcp))
             .await
             .context("TLS handshake timed out")?
@@ -139,16 +151,12 @@ impl CastClient {
 
         let mut client = Self {
             stream,
+            buf: BytesMut::new(),
             req_id: 0,
             connected_transports: Vec::new(),
         };
         client.send_connect(RECEIVER_ID).await?;
         Ok(client)
-    }
-
-    fn next_id(&mut self) -> u64 {
-        self.req_id += 1;
-        self.req_id
     }
 
     async fn send_json(&mut self, dest: &str, ns: &str, payload: &Value) -> Result<()> {
@@ -168,41 +176,66 @@ impl CastClient {
         Ok(())
     }
 
-    async fn recv_message(&mut self, wait: Duration) -> Result<Option<(String, Value)>> {
-        let mut len_buf = [0u8; 4];
-        match timeout(wait, self.stream.read_exact(&mut len_buf)).await {
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) => return Err(e.into()),
-            Err(_) => return Ok(None),
-        }
-        let len = u32::from_be_bytes(len_buf) as usize;
+    fn take_frame(&mut self) -> Result<Option<CastMessage>> {
+        let Some(header) = self.buf.first_chunk::<4>() else {
+            return Ok(None);
+        };
+        let len = u32::from_be_bytes(*header) as usize;
         if len > 2 * 1024 * 1024 {
             bail!("Cast frame too large: {len}");
         }
-        let mut body = vec![0u8; len];
-        timeout(wait, self.stream.read_exact(&mut body))
-            .await
-            .context("Timed out reading Cast frame body")??;
-
-        let msg = CastMessage::decode(&body[..])?;
-        if msg.namespace == NS_HEARTBEAT {
-            if let Some(ref s) = msg.payload_utf8 {
-                if s.contains("\"PING\"") {
-                    let _ = self
-                        .send_json(RECEIVER_ID, NS_HEARTBEAT, &json!({"type": "PONG"}))
-                        .await;
-                }
-            }
+        if self.buf.len() < 4 + len {
             return Ok(None);
         }
+        self.buf.advance(4);
+        Ok(Some(CastMessage::decode(self.buf.split_to(len))?))
+    }
 
-        if let Some(s) = msg.payload_utf8 {
-            if let Ok(v) = serde_json::from_str::<Value>(&s) {
-                debug!("RECV [{}] {}", msg.namespace, v);
-                return Ok(Some((msg.namespace, v)));
+    /// Next non-heartbeat JSON message, or `None` once `wait` has passed. Answers PINGs itself.
+    async fn recv_message(&mut self, wait: Duration) -> Result<Option<(String, Value)>> {
+        let deadline = Instant::now() + wait;
+        loop {
+            while let Some(msg) = self.take_frame()? {
+                let payload = msg.payload_utf8.unwrap_or_default();
+                if msg.namespace == NS_HEARTBEAT {
+                    if payload.contains("\"PING\"") {
+                        self.send_json(RECEIVER_ID, NS_HEARTBEAT, &json!({"type": "PONG"}))
+                            .await?;
+                    }
+                } else if let Ok(v) = serde_json::from_str::<Value>(&payload) {
+                    debug!("RECV [{}] {}", msg.namespace, v);
+                    return Ok(Some((msg.namespace, v)));
+                }
+            }
+            match timeout_at(deadline, self.stream.read_buf(&mut self.buf)).await {
+                Ok(Ok(0)) => bail!("TV closed the Cast connection"),
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => return Err(e.into()),
+                Err(_) => return Ok(None),
             }
         }
-        Ok(None)
+    }
+
+    /// Send a request and wait for the reply carrying its request id.
+    async fn request(
+        &mut self,
+        dest: &str,
+        ns: &str,
+        mut payload: Value,
+        wait: Duration,
+    ) -> Result<Value> {
+        self.req_id += 1;
+        let id = self.req_id;
+        let kind = payload["type"].as_str().unwrap_or("request").to_string();
+        payload["requestId"] = json!(id);
+        self.send_json(dest, ns, &payload).await?;
+        let deadline = Instant::now() + wait;
+        while let Some((got_ns, val)) = self.recv_message(deadline - Instant::now()).await? {
+            if got_ns == ns && val["requestId"].as_u64() == Some(id) {
+                return Ok(val);
+            }
+        }
+        bail!("TV did not answer {kind}")
     }
 
     pub async fn send_connect(&mut self, dest: &str) -> Result<()> {
@@ -220,79 +253,68 @@ impl CastClient {
             .await
     }
 
-    pub async fn drain_briefly(&mut self) -> Result<()> {
-        for _ in 0..4 {
-            match self.recv_message(Duration::from_millis(40)).await? {
-                Some(_) => continue,
-                None => break,
-            }
-        }
-        Ok(())
-    }
-
     pub async fn get_receiver_status(&mut self) -> Result<ReceiverStatus> {
-        let id = self.next_id();
-        self.send_json(
-            RECEIVER_ID,
-            NS_RECEIVER,
-            &json!({"type": "GET_STATUS", "requestId": id}),
-        )
-        .await?;
-
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
-        while tokio::time::Instant::now() < deadline {
-            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if let Some((ns, val)) = self.recv_message(rem).await? {
-                if ns == NS_RECEIVER && val.get("type").and_then(|v| v.as_str()) == Some("RECEIVER_STATUS") {
-                    return Ok(parse_receiver_status(&val));
-                }
-            }
-        }
-        bail!("Timed out waiting for RECEIVER_STATUS")
+        let val = self
+            .request(
+                RECEIVER_ID,
+                NS_RECEIVER,
+                json!({"type": "GET_STATUS"}),
+                Duration::from_secs(6),
+            )
+            .await?;
+        Ok(parse_receiver_status(&val))
     }
 
     pub async fn stop_app(&mut self, session_id: &str) -> Result<()> {
-        let id = self.next_id();
-        self.send_json(
+        self.request(
             RECEIVER_ID,
             NS_RECEIVER,
-            &json!({"type": "STOP", "sessionId": session_id, "requestId": id}),
+            json!({"type": "STOP", "sessionId": session_id}),
+            Duration::from_secs(5),
         )
         .await?;
-        tokio::time::sleep(Duration::from_millis(800)).await;
         Ok(())
     }
 
-    pub async fn set_volume(&mut self, level: f64) -> Result<()> {
-        let id = self.next_id();
-        let clamped = level.clamp(0.0, 1.0);
-        self.send_json(
+    /// Change volume level, mute, or both; `None` leaves that setting alone.
+    pub async fn set_volume(&mut self, level: Option<f64>, muted: Option<bool>) -> Result<()> {
+        let mut volume = json!({});
+        if let Some(level) = level {
+            volume["level"] = json!(level.clamp(0.0, 1.0));
+        }
+        if let Some(muted) = muted {
+            volume["muted"] = json!(muted);
+        }
+        self.request(
             RECEIVER_ID,
             NS_RECEIVER,
-            &json!({"type": "SET_VOLUME", "volume": {"level": clamped, "muted": false}, "requestId": id}),
+            json!({"type": "SET_VOLUME", "volume": volume}),
+            Duration::from_secs(5),
         )
-        .await
+        .await?;
+        Ok(())
     }
 
     pub async fn launch_app(&mut self, app_id: &str) -> Result<ReceiverStatus> {
-        let id = self.next_id();
         self.send_json(
             RECEIVER_ID,
             NS_RECEIVER,
-            &json!({"type": "LAUNCH", "appId": app_id, "requestId": id}),
+            &json!({"type": "LAUNCH", "appId": app_id, "requestId": 0}),
         )
         .await?;
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-        while tokio::time::Instant::now() < deadline {
-            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if let Some((ns, val)) = self.recv_message(rem).await? {
-                if ns == NS_RECEIVER && val.get("type").and_then(|v| v.as_str()) == Some("RECEIVER_STATUS") {
-                    let st = parse_receiver_status(&val);
-                    if st.app_id.as_deref() == Some(app_id) && st.transport_id.is_some() {
-                        return Ok(st);
-                    }
-                }
+        // The app can take several status updates to come up with a transport.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while let Some((ns, val)) = self.recv_message(deadline - Instant::now()).await? {
+            if ns != NS_RECEIVER {
+                continue;
+            }
+            if val["type"] == "LAUNCH_ERROR" {
+                bail!("TV refused to launch the media player: {}", val["reason"]);
+            }
+            let st = parse_receiver_status(&val);
+            if st.app_id.as_deref() == Some(app_id) && st.transport_id.is_some() {
+                return Ok(st);
             }
         }
         bail!("Timed out launching Cast app {app_id}")
@@ -307,7 +329,8 @@ impl CastClient {
         is_live: bool,
     ) -> Result<MediaStatus> {
         self.send_connect(transport_id).await?;
-        let id = self.next_id();
+        self.req_id += 1;
+        let id = self.req_id;
         let stream_type = if is_live { "LIVE" } else { "BUFFERED" };
         self.send_json(
             transport_id,
@@ -329,42 +352,63 @@ impl CastClient {
         )
         .await?;
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-        while tokio::time::Instant::now() < deadline {
-            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if let Some((ns, val)) = self.recv_message(rem).await? {
-                if ns == NS_MEDIA && val.get("type").and_then(|v| v.as_str()) == Some("MEDIA_STATUS") {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while let Some((ns, val)) = self.recv_message(deadline - Instant::now()).await? {
+            if ns != NS_MEDIA {
+                continue;
+            }
+            match val["type"].as_str() {
+                Some("LOAD_FAILED" | "LOAD_CANCELLED" | "INVALID_REQUEST")
+                    if val["requestId"].as_u64() == Some(id) =>
+                {
+                    bail!(
+                        "TV could not play this ({})",
+                        val["type"].as_str().unwrap_or("")
+                    );
+                }
+                Some("MEDIA_STATUS") => {
+                    // The previous video can still report in here; only ours counts.
                     if let Some(ms) = parse_media_status(&val) {
-                        if ms.player_state == "PLAYING" || ms.player_state == "BUFFERING" {
+                        let ours = ms.content_id.as_deref().is_none_or(|c| c == content_url);
+                        if ours && ms.is_active() {
                             return Ok(ms);
                         }
                     }
                 }
+                _ => {}
             }
         }
-        bail!("Timed out waiting for MEDIA_STATUS after LOAD")
+        bail!("TV did not start playing within 20 seconds")
     }
 
     pub async fn get_media_status(&mut self, transport_id: &str) -> Result<Option<MediaStatus>> {
-        self.send_connect(transport_id).await?;
-        let id = self.next_id();
-        self.send_json(
-            transport_id,
-            NS_MEDIA,
-            &json!({"type": "GET_STATUS", "requestId": id}),
-        )
-        .await?;
+        self.media_request(transport_id, json!({"type": "GET_STATUS"}))
+            .await
+    }
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while tokio::time::Instant::now() < deadline {
-            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if let Some((ns, val)) = self.recv_message(rem).await? {
-                if ns == NS_MEDIA && val.get("type").and_then(|v| v.as_str()) == Some("MEDIA_STATUS") {
-                    return Ok(parse_media_status(&val));
-                }
-            }
+    /// Send a media command (GET_STATUS, PAUSE, PLAY, SEEK) and return the resulting status.
+    pub async fn media_request(
+        &mut self,
+        transport_id: &str,
+        payload: Value,
+    ) -> Result<Option<MediaStatus>> {
+        self.send_connect(transport_id).await?;
+        let val = self
+            .request(transport_id, NS_MEDIA, payload, Duration::from_secs(6))
+            .await?;
+        if val["type"] != "MEDIA_STATUS" {
+            bail!("TV rejected the command: {}", val["type"]);
         }
-        Ok(None)
+        Ok(parse_media_status(&val))
+    }
+}
+
+impl MediaStatus {
+    pub fn is_active(&self) -> bool {
+        matches!(
+            self.player_state.as_str(),
+            "PLAYING" | "BUFFERING" | "PAUSED"
+        )
     }
 }
 
@@ -380,6 +424,7 @@ fn parse_receiver_status(val: &Value) -> ReceiverStatus {
             .and_then(|a| a.as_array())
             .and_then(|a| a.first())
         {
+            st.idle_screen = app["isIdleScreen"].as_bool().unwrap_or(false);
             st.app_id = app.get("appId").and_then(|v| v.as_str()).map(String::from);
             st.display_name = app
                 .get("displayName")
@@ -428,69 +473,116 @@ fn parse_media_status(val: &Value) -> Option<MediaStatus> {
         current_time,
         title,
         idle_reason,
+        content_id: entry["media"]["contentId"].as_str().map(String::from),
+        duration: entry["media"]["duration"].as_f64().filter(|d| *d > 0.0),
+        media_session_id: entry["mediaSessionId"].as_i64(),
     })
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct DiscoveredDevice {
     pub ip: String,
     pub name: String,
     pub model: String,
 }
 
-pub async fn scan_subnet(subnet_prefix: &str) -> Result<Vec<DiscoveredDevice>> {
-    let prefix = subnet_prefix.trim_end_matches('.');
+/// This machine's address on the route to `dest`. Connecting a UDP socket sends nothing.
+pub fn local_ip_towards(dest: IpAddr) -> Result<IpAddr> {
+    let any: SocketAddr = if dest.is_ipv4() {
+        (Ipv4Addr::UNSPECIFIED, 0).into()
+    } else {
+        (Ipv6Addr::UNSPECIFIED, 0).into()
+    };
+    let sock = UdpSocket::bind(any)?;
+    sock.connect((dest, 9))
+        .with_context(|| format!("No network route to {dest}"))?;
+    Ok(sock.local_addr()?.ip())
+}
+
+fn default_subnet() -> Result<String> {
+    match local_ip_towards(Ipv4Addr::new(1, 1, 1, 1).into())? {
+        IpAddr::V4(ip) => {
+            let [a, b, c, _] = ip.octets();
+            Ok(format!("{a}.{b}.{c}"))
+        }
+        IpAddr::V6(_) => bail!("No IPv4 network found; pass --subnet"),
+    }
+}
+
+/// Find Cast devices on `subnet` (e.g. "192.168.0"), or on this machine's own network.
+pub async fn scan(subnet: Option<&str>) -> Result<Vec<DiscoveredDevice>> {
+    let prefix = match subnet {
+        Some(s) => s.trim_end_matches('.').to_string(),
+        None => default_subnet()?,
+    };
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_millis(1200))
+        .timeout(Duration::from_secs(2))
         .build()?;
 
-    let mut handles = Vec::with_capacity(254);
-    for host in 1..=254u8 {
-        let ip = format!("{prefix}.{host}");
-        let c = client.clone();
-        handles.push(tokio::spawn(async move {
-            let addr = format!("{ip}:8009");
-            if timeout(Duration::from_millis(250), TcpStream::connect(&addr))
-                .await
-                .ok()
-                .and_then(|r| r.ok())
-                .is_none()
-            {
-                return None;
-            }
-            let url = format!("http://{ip}:8008/setup/eureka_info");
-            let (name, model) = match c.get(&url).send().await {
-                Ok(r) if r.status().is_success() => match r.json::<Value>().await {
-                    Ok(v) => {
-                        let name = v
-                            .get("name")
-                            .and_then(|x| x.as_str())
-                            .unwrap_or("Cast Device")
-                            .to_string();
-                        let model = v
-                            .get("device_info")
-                            .and_then(|d| d.get("model_name"))
-                            .and_then(|x| x.as_str())
-                            .unwrap_or("Chromecast / Android TV")
-                            .to_string();
-                        (name, model)
-                    }
-                    Err(_) => ("Cast Device".to_string(), "Unknown".to_string()),
-                },
-                _ => ("Cast Device".to_string(), "Unknown".to_string()),
-            };
-            Some(DiscoveredDevice { ip, name, model })
-        }));
-    }
+    // 64 at a time: macOS allows a process 256 open sockets by default.
+    let mut found: Vec<(u8, DiscoveredDevice)> = futures_util::stream::iter(1..=254u8)
+        .map(|host| {
+            let ip = format!("{prefix}.{host}");
+            let client = client.clone();
+            async move { Some((host, probe(&client, ip).await?)) }
+        })
+        .buffer_unordered(64)
+        .filter_map(|d| async move { d })
+        .collect()
+        .await;
+    found.sort_by_key(|(host, _)| *host);
+    Ok(found.into_iter().map(|(_, d)| d).collect())
+}
 
-    let mut found = Vec::new();
-    for h in handles {
-        if let Ok(Some(dev)) = h.await {
-            found.push(dev);
-        }
+async fn probe(client: &reqwest::Client, ip: String) -> Option<DiscoveredDevice> {
+    timeout(
+        Duration::from_millis(800),
+        TcpStream::connect((ip.as_str(), 8009)),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let info: Value = async {
+        client
+            .get(format!("http://{ip}:8008/setup/eureka_info"))
+            .send()
+            .await?
+            .json()
+            .await
     }
-    found.sort_by(|a, b| a.ip.cmp(&b.ip));
-    Ok(found)
+    .await
+    .unwrap_or_default();
+    Some(DiscoveredDevice {
+        name: info["name"].as_str().unwrap_or("Cast device").to_string(),
+        model: info["device_info"]["model_name"]
+            .as_str()
+            .unwrap_or("Chromecast / Android TV")
+            .to_string(),
+        ip,
+    })
+}
+
+/// Turn `--tv` (an IP, part of a TV's name, or nothing) into an IP address.
+pub async fn find_tv(wanted: Option<&str>) -> Result<IpAddr> {
+    if let Some(ip) = wanted.and_then(|w| w.parse().ok()) {
+        return Ok(ip);
+    }
+    let mut found = scan(None).await?;
+    if let Some(name) = wanted {
+        let name = name.to_lowercase();
+        found.retain(|d| d.name.to_lowercase().contains(&name));
+    }
+    match found.as_slice() {
+        [tv] => Ok(tv.ip.parse()?),
+        [] => bail!("No matching TV answered on this network. Is it turned on?"),
+        many => bail!(
+            "More than one TV found, pick one with --tv: {}",
+            many.iter()
+                .map(|d| format!("{} ({})", d.name, d.ip))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
 }
 
 pub async fn ensure_media_receiver(cc: &mut CastClient) -> Result<String> {
