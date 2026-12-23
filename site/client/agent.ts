@@ -53,7 +53,8 @@ async function request(path: string, body?: unknown): Promise<AgentState | null>
 }
 
 export function useAgent() {
-  // Off until asked for: the first call can make the browser show a permission prompt.
+  // Polls only once a call has worked. Until then every call can make the browser ask for
+  // permission, so it takes a click.
   const [enabled, setEnabled] = useState(() => window.localStorage.getItem(STORAGE_AGENT) === "1");
   const [state, setState] = useState<AgentState | null>(null);
   const [failed, setFailed] = useState(false);
@@ -70,6 +71,7 @@ export function useAgent() {
       setState(next);
       setFailed(false);
       window.localStorage.setItem(STORAGE_AGENT, "1");
+      setEnabled(true);
     } catch {
       setState(null);
       setFailed(true);
@@ -98,10 +100,7 @@ export function useAgent() {
     tvs: state?.tvs ?? [],
     session: state?.session ?? null,
     error: state?.error ?? null,
-    connect() {
-      setEnabled(true);
-      void refresh();
-    },
+    connect: () => void refresh(),
     async scan() {
       setState(await request("/api/scan"));
     },

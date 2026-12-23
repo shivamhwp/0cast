@@ -651,9 +651,10 @@ function RemoteCastPage() {
   const sessionTv = session ? agent.tvs.find((t) => t.ip === session.tv)?.name || session.tv : "";
 
   useEffect(() => {
-    // Nothing picked yet, or the picked TV got a new address and it's the only one here.
-    const [only] = agent.tvs;
-    if (only && !localTv && (localIp ? agent.tvs.length === 1 : !roomCode)) selectLocalTv(only.ip);
+    // Nothing usable picked yet, or the picked TV got a new address and it's the only one here.
+    const [first] = agent.tvs;
+    const pairedOnline = discoveredTvs.some((t) => t.code === roomCode && t.online);
+    if (first && !localTv && (localIp ? agent.tvs.length === 1 : !pairedOnline)) selectLocalTv(first.ip);
   }, [agent.tvs.map((t) => t.ip).join(","), localIp, roomCode]);
 
   function selectLocalTv(ip: string) {
