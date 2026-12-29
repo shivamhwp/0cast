@@ -110,13 +110,13 @@ export default capsule({
           .first();
         if (existing) {
           if (args.name?.trim() && args.name.trim() !== existing.name) {
-            await ctx.db.rooms.patch(existing.id, { name: args.name.trim() });
+            await ctx.db.rooms.update(existing.id, { name: args.name.trim() });
           }
           return existing;
         }
 
         const now = Date.now();
-        const id = await ctx.db.rooms.insert({
+        return await ctx.db.rooms.insert({
           code,
           name: args.name?.trim() || "living room tv",
           netId: "",
@@ -132,7 +132,6 @@ export default capsule({
           seekDelta: 0,
           lastActiveAt: now,
         });
-        return await ctx.db.rooms.get(id);
       },
       {
         tool: {
@@ -151,7 +150,7 @@ export default capsule({
           .withIndex("by_code", (q) => q.eq("code", code))
           .first();
         if (existing) {
-          await ctx.db.rooms.patch(existing.id, { name });
+          await ctx.db.rooms.update(existing.id, { name });
         }
       },
       {
@@ -163,7 +162,10 @@ export default capsule({
     ),
 
     castLink: mutation(
-      async (ctx, args: { code: string; url: string; title?: string }) => {
+      async (
+        ctx,
+        args: { code: string; url: string; title?: string }
+      ): Promise<{ ok: boolean; error?: string; title?: string; kind?: string; url?: string }> => {
         const code = normalizeRoomCode(args.code);
         if (!code) return { ok: false, error: "select or pair a tv first" };
 
@@ -178,7 +180,7 @@ export default capsule({
           .first();
 
         if (existing) {
-          await ctx.db.rooms.patch(existing.id, {
+          await ctx.db.rooms.update(existing.id, {
             url: parsed.url,
             title,
             kind: parsed.kind,
@@ -231,7 +233,7 @@ export default capsule({
           .withIndex("by_code", (q) => q.eq("code", code))
           .first();
         if (!room) return;
-        await ctx.db.rooms.patch(room.id, {
+        await ctx.db.rooms.update(room.id, {
           paused: !room.paused,
           lastActiveAt: Date.now(),
         });
@@ -251,7 +253,7 @@ export default capsule({
           .withIndex("by_code", (q) => q.eq("code", code))
           .first();
         if (!room) return;
-        await ctx.db.rooms.patch(room.id, {
+        await ctx.db.rooms.update(room.id, {
           muted: !room.muted,
           lastActiveAt: Date.now(),
         });
@@ -271,7 +273,7 @@ export default capsule({
           .withIndex("by_code", (q) => q.eq("code", code))
           .first();
         if (!room) return;
-        await ctx.db.rooms.patch(room.id, {
+        await ctx.db.rooms.update(room.id, {
           seekSeq: room.seekSeq + 1,
           seekDelta: args.delta,
           lastActiveAt: Date.now(),
@@ -292,7 +294,7 @@ export default capsule({
           .withIndex("by_code", (q) => q.eq("code", code))
           .first();
         if (!room) return;
-        await ctx.db.rooms.patch(room.id, {
+        await ctx.db.rooms.update(room.id, {
           url: "",
           title: "",
           kind: "idle",
@@ -331,7 +333,7 @@ export default capsule({
         .first();
 
       if (existing) {
-        await ctx.db.rooms.patch(existing.id, {
+        await ctx.db.rooms.update(existing.id, {
           netId,
           lastSeenAt: now,
           ...(body.name?.trim() ? { name: body.name.trim() } : {}),
