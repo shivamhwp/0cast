@@ -800,6 +800,22 @@ function RemoteCastPage() {
     }
   }
 
+  async function castTab(tab: string) {
+    if (!localTv) {
+      setStatusMsg("pick a tv this computer casts to first");
+      return;
+    }
+    setIsCasting(true);
+    try {
+      await agent.playTab(tab, localTv.ip, quality, lowLatency);
+      setStatusMsg("");
+    } catch (e) {
+      setStatusMsg(e instanceof Error ? e.message : String(e));
+    } finally {
+      setIsCasting(false);
+    }
+  }
+
   async function handlePaste() {
     try {
       const text = await navigator.clipboard.readText();
@@ -870,6 +886,43 @@ function RemoteCastPage() {
                   cast from this computer to a chromecast or android tv, or open this site on any tv and pair it.
                 </p>
               </div>
+
+              {/* SECTION: CAST A TAB */}
+              {agent.tabs.length > 0 ? (
+                <section className="settings-section">
+                  <div className="settings-section-head">
+                    <h2 className="settings-section-title">cast a tab</h2>
+                  </div>
+                  <div className="settings-group">
+                    {agent.tabs.map((tab) => {
+                      const followed = tab.id === agent.following;
+                      return (
+                        <div key={tab.id} className="settings-row" data-active={followed ? "true" : undefined}>
+                          <div className="settings-row-text">
+                            <div className="settings-row-title">
+                              <span className="value">{tab.title || "untitled"}</span>
+                            </div>
+                            <div className="settings-row-desc">
+                              {followed ? "the tv plays whatever this tab moves to next." : <span className="value">{tab.artist}</span>}
+                            </div>
+                          </div>
+                          <div className="settings-row-control">
+                            {followed ? (
+                              <button type="button" className="btn" data-variant="destructive" onClick={() => void controlLocal({ action: "stop" })}>
+                                stop
+                              </button>
+                            ) : (
+                              <button type="button" className="btn" data-variant="default" disabled={isCasting} onClick={() => void castTab(tab.id)}>
+                                cast tab
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </section>
+              ) : null}
 
               {/* SECTION: CAST LINK */}
               <section className="settings-section">

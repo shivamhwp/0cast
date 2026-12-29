@@ -324,14 +324,12 @@ impl CastClient {
         &mut self,
         transport_id: &str,
         content_url: &str,
-        content_type: &str,
-        title: &str,
-        is_live: bool,
+        media: Value,
+        start: f64,
     ) -> Result<MediaStatus> {
         self.send_connect(transport_id).await?;
         self.req_id += 1;
         let id = self.req_id;
-        let stream_type = if is_live { "LIVE" } else { "BUFFERED" };
         self.send_json(
             transport_id,
             NS_MEDIA,
@@ -339,15 +337,8 @@ impl CastClient {
                 "type": "LOAD",
                 "requestId": id,
                 "autoplay": true,
-                "media": {
-                    "contentId": content_url,
-                    "contentType": content_type,
-                    "streamType": stream_type,
-                    "metadata": {
-                        "metadataType": 0,
-                        "title": title
-                    }
-                }
+                "currentTime": start,
+                "media": media
             }),
         )
         .await?;

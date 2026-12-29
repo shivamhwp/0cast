@@ -1,8 +1,10 @@
 //! `0cast serve`: a control API on this machine that the 0cast site drives from the browser.
 
 use crate::{
+    ardia,
     cast::{self, DiscoveredDevice},
     session::{self, Command, CommandSender, PlayOptions, Status},
+    source::video_in_tab,
 };
 use axum::{
     extract::{Request, State},
@@ -17,14 +19,17 @@ use serde_json::{json, Value};
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     sync::{mpsc, oneshot, watch},
     task::JoinHandle,
+    time::MissedTickBehavior,
 };
 use tower_http::cors::CorsLayer;
 use tracing::{info, warn};
+
+const YOUTUBE: &str = "https://www.youtube.com/";
 
 pub struct Config {
     pub port: u16,
@@ -39,7 +44,19 @@ struct Agent {
     current: tokio::sync::Mutex<Option<Running>>,
     status: Mutex<Option<watch::Receiver<Status>>>,
     error: Mutex<Option<String>>,
+    following: Mutex<Option<Following>>,
 }
+
+/// The browser tab the TV is keeping up with.
+#[derive(Clone, PartialEq)]
+struct Following {
+    tab: String,
+    /// Tells this apart from an earlier follow of the same tab
+    since: Instant,
+}
+
+/// Whether the cast played to its end, or `Err` if it failed.
+type Ending = oneshot::Receiver<Result<bool, ()>>;
 
 struct Running {
     tv: IpAddr,
@@ -59,6 +76,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
         current: Default::default(),
         status: Mutex::default(),
         error: Mutex::default(),
+        following: Mutex::default(),
     });
 
     let cors = CorsLayer::new()
@@ -69,6 +87,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     let app = Router::new()
         .route("/api/state", get(state))
         .route("/api/scan", post(scan))
+        .route("/api/tabs", get(tabs))
         .route("/api/play", post(play))
         .route("/api/control", post(control))
         .layer(cors)
@@ -130,6 +149,7 @@ async fn state(State(agent): State<Arc<Agent>>) -> Json<Value> {
         "tvs": *agent.tvs.lock().unwrap(),
         "session": status,
         "error": *agent.error.lock().unwrap(),
+        "following": agent.following.lock().unwrap().as_ref().map(|f| &f.tab),
     }))
 }
 
@@ -145,20 +165,133 @@ async fn scan(State(agent): State<Arc<Agent>>) -> Json<Value> {
     state(State(agent)).await
 }
 
-#[derive(Deserialize)]
+/// Browser tabs that can be cast. Empty without Ardia.
+async fn tabs() -> Json<Value> {
+    Json(json!({ "tabs": ardia::media_tabs().await.unwrap_or_default() }))
+}
+
+#[derive(Clone, Deserialize)]
 struct PlayRequest {
+    #[serde(default)]
     source: String,
+    /// Cast what this browser tab is playing instead, and whatever it plays next
+    tab: Option<String>,
     tv: IpAddr,
     quality: Option<String>,
     #[serde(default)]
     low_latency: bool,
 }
 
-async fn play(State(agent): State<Arc<Agent>>, Json(req): Json<PlayRequest>) -> Response {
-    if req.source.trim().is_empty() {
-        return fail(StatusCode::BAD_REQUEST, "Paste a link first");
+async fn play(State(agent): State<Arc<Agent>>, Json(mut req): Json<PlayRequest>) -> Response {
+    let Some(tab) = req.tab.take() else {
+        if req.source.trim().is_empty() {
+            return fail(StatusCode::BAD_REQUEST, "Paste a link first");
+        }
+        *agent.following.lock().unwrap() = None;
+        cast(&agent, req, 0.0, None).await;
+        return StatusCode::ACCEPTED.into_response();
+    };
+
+    req.source = match ardia::tab_url(&tab).await.map(|url| video_in_tab(&url)) {
+        Ok(Some(video)) => video,
+        Ok(None) => return fail(StatusCode::BAD_REQUEST, "That tab isn't on a video"),
+        Err(e) => return fail(StatusCode::BAD_GATEWAY, format!("{e:#}")),
+    };
+    // Pausing first makes Ardia report exactly where the tab got to.
+    let _ = ardia::pause(&tab).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let media = ardia::media_tab(&tab).await.ok().flatten();
+    let start = media.and_then(|m| m.position).unwrap_or(0.0);
+    let following = Following {
+        tab,
+        since: Instant::now(),
+    };
+    *agent.following.lock().unwrap() = Some(following.clone());
+    if let Some(ending) = cast(&agent, req.clone(), start, Some(&following)).await {
+        tokio::spawn(async move {
+            follow(&agent, req, &following, ending).await;
+            let mut now = agent.following.lock().unwrap();
+            if now.as_ref() == Some(&following) {
+                *now = None;
+            }
+        });
     }
+    StatusCode::ACCEPTED.into_response()
+}
+
+/// Keep the TV on whatever the tab is on: when the tab moves to another video the TV does too,
+/// and when the TV finishes one, the tab is moved to its next.
+async fn follow(agent: &Arc<Agent>, mut req: PlayRequest, following: &Following, ending: Ending) {
+    let tab = &following.tab;
+    let mut ending = Some(ending);
+    // Seconds the tab has stayed paused. A page that's still loading can start itself again.
+    let mut quiet = 0;
+    let mut misses = 0;
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            end = async { ending.as_mut().unwrap().await }, if ending.is_some() => {
+                ending = None;
+                match end {
+                    Ok(Ok(true)) => {
+                        let _ = ardia::play_out(tab).await;
+                    }
+                    // The tab's next video may work.
+                    Ok(Err(())) => {}
+                    _ => return,
+                }
+            }
+            _ = tick.tick() => {
+                if agent.following.lock().unwrap().as_ref() != Some(following) {
+                    return;
+                }
+                let Ok(url) = ardia::tab_url(tab).await else {
+                    misses += 1;
+                    if misses == 5 {
+                        info!("The tab is gone, so the TV stays on this video");
+                        return;
+                    }
+                    continue;
+                };
+                misses = 0;
+                let media = ardia::media_tab(tab).await.ok().flatten();
+                let has_media = media.is_some();
+                let playing = media.is_some_and(|m| m.state == "playing");
+                // Elsewhere an address doesn't say whether there's a video, but playing does.
+                let next = video_in_tab(&url)
+                    .filter(|v| *v != req.source && (playing || v.starts_with(YOUTUBE)));
+                if let Some(video) = next {
+                    info!("The tab moved to {video}");
+                    req.source = video;
+                    quiet = 0;
+                    ending = cast(agent, req.clone(), 0.0, Some(following)).await;
+                }
+                // Only until it holds, so it can still be played here on purpose.
+                if quiet < 3 {
+                    if playing {
+                        quiet = 0;
+                        let _ = ardia::pause(tab).await;
+                    } else if has_media {
+                        quiet += 1;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Start a cast in place of the current one. None if `following` has been replaced meanwhile.
+async fn cast(
+    agent: &Arc<Agent>,
+    req: PlayRequest,
+    start: f64,
+    following: Option<&Following>,
+) -> Option<Ending> {
     let mut current = agent.current.lock().await;
+    if following.is_some() && agent.following.lock().unwrap().as_ref() != following {
+        return None;
+    }
     let same_tv = current.as_ref().is_some_and(|r| r.tv == req.tv);
     let ending = if same_tv {
         Command::Release
@@ -183,18 +316,21 @@ async fn play(State(agent): State<Arc<Agent>>, Json(req): Json<PlayRequest>) -> 
         quality: req.quality.unwrap_or_else(|| "best".into()),
         bind: agent.media_bind,
         low_latency: req.low_latency,
+        start,
         ..PlayOptions::new(req.tv)
     };
     let (commands, rx) = mpsc::channel(8);
+    let (ended, ending) = oneshot::channel();
     let task = tokio::spawn({
         let agent = agent.clone();
         async move {
             let result = session::run(opts, status_tx, rx).await;
-            if let Err(e) = result {
+            if let Err(e) = &result {
                 warn!("Cast ended: {e:#}");
                 *agent.error.lock().unwrap() = Some(format!("{e:#}"));
             }
             *agent.status.lock().unwrap() = None;
+            let _ = ended.send(result.map_err(|_| ()));
         }
     });
     *current = Some(Running {
@@ -202,12 +338,15 @@ async fn play(State(agent): State<Arc<Agent>>, Json(req): Json<PlayRequest>) -> 
         commands,
         task,
     });
-    StatusCode::ACCEPTED.into_response()
+    Some(ending)
 }
 
 async fn control(State(agent): State<Arc<Agent>>, Json(command): Json<Command>) -> Response {
+    let followed =
+        matches!(command, Command::Stop) && agent.following.lock().unwrap().take().is_some();
     let commands = match &*agent.current.lock().await {
         Some(running) if !running.task.is_finished() => running.commands.clone(),
+        _ if followed => return StatusCode::NO_CONTENT.into_response(),
         _ => return fail(StatusCode::CONFLICT, "Nothing is casting"),
     };
     match send(&commands, command).await {

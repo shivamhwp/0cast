@@ -91,7 +91,7 @@ impl SegmentBuffer {
 /// A running proxy or file server. Dropping it stops the server and frees the port.
 pub struct Server {
     pub state: Option<Arc<ProxyState>>,
-    tasks: JoinSet<()>,
+    pub tasks: JoinSet<()>,
 }
 
 impl Server {
@@ -256,7 +256,7 @@ pub async fn start_file_server(path: PathBuf, bind_addr: SocketAddr) -> Result<S
     })
 }
 
-async fn spawn_http_server(bind_addr: SocketAddr, app: Router) -> Result<JoinSet<()>> {
+pub async fn spawn_http_server(bind_addr: SocketAddr, app: Router) -> Result<JoinSet<()>> {
     let app = app.layer(
         CorsLayer::new()
             .allow_origin(Any)

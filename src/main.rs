@@ -1,5 +1,7 @@
+mod ardia;
 mod cast;
 mod proxy;
+mod relay;
 mod serve;
 mod session;
 mod source;
@@ -203,6 +205,7 @@ async fn main() -> Result<()> {
                 low_latency,
                 direct,
                 keep,
+                start: 0.0,
             })
             .await?;
         }
@@ -217,14 +220,14 @@ async fn play(opts: PlayOptions) -> Result<()> {
     let run = session::run(opts, status, rx);
     tokio::pin!(run);
     tokio::select! {
-        result = &mut run => return result,
+        result = &mut run => return result.map(|_| ()),
         _ = tokio::signal::ctrl_c() => {}
     }
     // The TV can't keep playing without this process, so close its player too.
     let (reply, _stopped) = oneshot::channel();
     let _ = commands.try_send((Command::Stop, reply));
     tokio::select! {
-        result = run => result,
+        result = run => result.map(|_| ()),
         _ = tokio::signal::ctrl_c() => Ok(()),
     }
 }
