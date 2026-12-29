@@ -23,11 +23,20 @@ export interface AgentSession {
   muted: boolean;
 }
 
+/** A tab in this computer's browser with something playing or paused in it */
+export interface AgentTab {
+  id: string;
+  title: string;
+  artist: string;
+}
+
 interface AgentState {
   version: string;
   tvs: AgentTv[];
   session: AgentSession | null;
   error: string | null;
+  /** The tab the TV is keeping up with */
+  following?: string | null;
 }
 
 export type AgentCommand =
@@ -35,9 +44,9 @@ export type AgentCommand =
   | { action: "seek" | "volume"; value: number }
   | { action: "mute"; value: boolean };
 
-async function request(path: string, body?: unknown): Promise<AgentState | null> {
+async function request<T = AgentState>(path: string, body?: unknown): Promise<T | null> {
   const res = await fetch(AGENT_URL + path, {
-    method: path === "/api/state" ? "GET" : "POST",
+    method: path === "/api/state" || path === "/api/tabs" ? "GET" : "POST",
     headers: body ? { "Content-Type": "application/json" } : undefined,
     body: body ? JSON.stringify(body) : undefined,
     cache: "no-store",
@@ -50,7 +59,7 @@ async function request(path: string, body?: unknown): Promise<AgentState | null>
     } catch {}
     throw new Error(message);
   }
-  return text ? (JSON.parse(text) as AgentState) : null;
+  return text ? (JSON.parse(text) as T) : null;
 }
 
 export function useAgent() {
@@ -58,6 +67,7 @@ export function useAgent() {
   // permission, so it takes a click.
   const [enabled, setEnabled] = useState(() => window.localStorage.getItem(STORAGE_AGENT) === "1");
   const [state, setState] = useState<AgentState | null>(null);
+  const [tabs, setTabs] = useState<AgentTab[]>([]);
   const [failed, setFailed] = useState(false);
   const lastScan = useRef(0);
 
@@ -76,7 +86,12 @@ export function useAgent() {
     } catch {
       setState(null);
       setFailed(true);
+      return;
     }
+    if (document.hidden) return;
+    // An older `0cast serve` doesn't know about tabs.
+    const found = await request<{ tabs: AgentTab[] }>("/api/tabs").catch(() => null);
+    setTabs(found?.tabs ?? []);
   }
 
   const delay = state ? 2_000 : 6_000;
@@ -101,12 +116,18 @@ export function useAgent() {
     tvs: state?.tvs ?? [],
     session: state?.session ?? null,
     error: state?.error ?? null,
+    tabs: state ? tabs : [],
+    following: state?.following ?? null,
     connect: () => void refresh(),
     async scan() {
       setState(await request("/api/scan"));
     },
     async play(source: string, tv: string, quality: string, lowLatency: boolean) {
       await request("/api/play", { source, tv, quality, low_latency: lowLatency });
+      await refresh();
+    },
+    async playTab(tab: string, tv: string, quality: string, lowLatency: boolean) {
+      await request("/api/play", { tab, tv, quality, low_latency: lowLatency });
       await refresh();
     },
     async control(command: AgentCommand) {

@@ -78,6 +78,10 @@ impl SourceSpec {
         None
     }
 
+    pub fn youtube_id(&self) -> Option<String> {
+        youtube_id(&Url::parse(self.raw.trim()).ok()?)
+    }
+
     pub async fn resolve(&self, client: &Client) -> Result<ResolvedSource> {
         let s = self.raw.trim();
 
@@ -402,15 +406,25 @@ async fn resolve_via_streamlink(url: &str, quality: &str) -> Result<String> {
 }
 
 async fn resolve_via_ytdlp(url: &str) -> Result<(String, String, bool)> {
+    // YouTube's only file with both picture and sound is 360p. Its HLS goes up to 1080p.
+    let is_youtube = Url::parse(url).is_ok_and(|u| youtube_id(&u).is_some());
+    let format = if is_youtube {
+        "bv*[protocol^=m3u8][vcodec^=avc1]/best[ext=mp4]/best"
+    } else {
+        "best[ext=mp4]/best"
+    };
     let out = Command::new("yt-dlp")
         .args([
             "--no-warnings",
+            "--no-playlist",
             "-f",
-            "best[ext=mp4]/best",
+            format,
             "--print",
             "%(title)s",
             "--print",
             "%(url)s",
+            "--print",
+            "%(acodec)s %(manifest_url)s",
             "--",
             url,
         ])
@@ -426,12 +440,48 @@ async fn resolve_via_ytdlp(url: &str) -> Result<(String, String, bool)> {
     let text = String::from_utf8_lossy(&out.stdout);
     let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
     let title = lines.next().unwrap_or("Stream").to_string();
-    let media_url = lines
+    let mut media_url = lines
         .next()
         .ok_or_else(|| anyhow!("yt-dlp returned no media URL"))?
         .to_string();
-    let is_hls = media_url.contains(".m3u8");
+    // Picture only: the manifest it came from has the sound.
+    if let Some(manifest) = lines.next().and_then(|l| l.strip_prefix("none http")) {
+        media_url = format!("http{manifest}");
+    }
+    let is_hls = media_url.contains(".m3u8") || media_url.contains("/manifest/hls_");
     Ok((media_url, title, is_hls))
+}
+
+fn youtube_id(url: &Url) -> Option<String> {
+    let host = url.host_str()?;
+    let mut path = url.path_segments()?;
+    let id = if host == "youtu.be" {
+        path.next()?.to_string()
+    } else if host == "youtube.com" || host.ends_with(".youtube.com") {
+        match path.next()? {
+            "watch" => url.query_pairs().find(|(k, _)| k == "v")?.1.into_owned(),
+            "shorts" | "live" | "embed" => path.next()?.to_string(),
+            _ => return None,
+        }
+    } else {
+        return None;
+    };
+    (!id.is_empty()).then_some(id)
+}
+
+/// The video a browser tab at `url` is on, written the same way however the tab got there.
+/// None for pages that only list videos, as far as we can tell from the address.
+pub fn video_in_tab(url: &str) -> Option<String> {
+    let mut url = Url::parse(url).ok()?;
+    if let Some(id) = youtube_id(&url) {
+        return Some(format!("https://www.youtube.com/watch?v={id}"));
+    }
+    let is_youtube = url.host_str().is_some_and(|h| h.ends_with("youtube.com"));
+    if is_youtube || !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    url.set_fragment(None);
+    Some(url.into())
 }
 
 fn capitalize(s: &str) -> String {
@@ -464,6 +514,23 @@ mod tests {
             SourceSpec::new("https://example.com/live.m3u8", "best").twitch_channel(),
             None
         );
+    }
+
+    #[test]
+    fn names_the_video_in_a_tab() {
+        let video = Some("https://www.youtube.com/watch?v=abc".to_string());
+        for url in [
+            "https://www.youtube.com/watch?v=abc&list=PL1&index=2&t=30s",
+            "https://www.youtube.com/shorts/abc",
+            "https://youtu.be/abc?si=x",
+        ] {
+            assert_eq!(video_in_tab(url), video);
+        }
+        assert_eq!(
+            video_in_tab("https://www.youtube.com/results?search_query=v"),
+            None
+        );
+        assert_eq!(video_in_tab("file:///etc/passwd"), None);
     }
 
     #[test]

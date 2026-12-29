@@ -3,6 +3,7 @@
 use crate::{
     cast::{self, CastClient, MediaStatus},
     proxy::{self, HlsPlan},
+    relay,
     source::{ResolvedSource, SourceSpec},
 };
 use anyhow::{anyhow, Context, Result};
@@ -45,6 +46,8 @@ pub struct PlayOptions {
     pub direct: bool,
     /// Recast when playback stalls or drops
     pub keep: bool,
+    /// Where to start a recording, in seconds
+    pub start: f64,
 }
 
 impl PlayOptions {
@@ -62,6 +65,7 @@ impl PlayOptions {
             low_latency: false,
             direct: false,
             keep: true,
+            start: 0.0,
         }
     }
 }
@@ -104,6 +108,8 @@ struct Media {
     content_type: String,
     title: String,
     is_live: bool,
+    /// Sound comes as separate AAC files, which the TV has to be told
+    split_audio: bool,
 }
 
 struct Session {
@@ -119,14 +125,16 @@ struct Session {
     /// Last playback position and when it moved
     progress: (f64, Instant),
     last_contact: Instant,
+    finished: bool,
 }
 
 /// Cast `opts.source` and follow it until it ends, someone stops it, or `commands` says so.
+/// Returns whether it played to its end.
 pub async fn run(
     opts: PlayOptions,
     status: watch::Sender<Status>,
     mut commands: CommandReceiver,
-) -> Result<()> {
+) -> Result<bool> {
     let client = reqwest::Client::builder()
         .pool_max_idle_per_host(16)
         .connect_timeout(Duration::from_secs(10))
@@ -196,7 +204,7 @@ pub async fn run(
                 })
                 .await;
             }
-            return other.map(|_| ());
+            return other.map(|_| false);
         }
     };
     status.send_modify(|s| {
@@ -210,6 +218,7 @@ pub async fn run(
         cc = CastClient::connect(opts.tv, opts.port).await?;
     }
 
+    let start = opts.start;
     let mut session = Session {
         opts,
         spec,
@@ -219,14 +228,15 @@ pub async fn run(
         cc,
         status,
         reload_pending: false,
-        progress: (0.0, Instant::now()),
+        progress: (start, Instant::now()),
         last_contact: Instant::now(),
+        finished: false,
     };
     let result = session.follow(&mut commands).await;
     if let Some(server) = session.server.take() {
         server.stop().await;
     }
-    result
+    result.map(|_| session.finished)
 }
 
 /// Resolve the source and start whatever server the TV needs to reach it.
@@ -269,6 +279,25 @@ async fn prepare(
                     content_type,
                     title,
                     is_live: true,
+                    split_audio: false,
+                };
+                (media, Some(server))
+            }
+            HlsPlan::Direct { is_live } if !opts.direct && spec.youtube_id().is_some() => {
+                let (server, url) = relay::start(
+                    client.clone(),
+                    playlist_url.parse()?,
+                    spec.quality.clone(),
+                    opts.bind,
+                    public_base,
+                )
+                .await?;
+                let media = Media {
+                    url,
+                    content_type: hls,
+                    title,
+                    is_live,
+                    split_audio: true,
                 };
                 (media, Some(server))
             }
@@ -278,6 +307,7 @@ async fn prepare(
                     content_type: hls,
                     title,
                     is_live: !matches!(plan, HlsPlan::Direct { is_live: false }),
+                    split_audio: false,
                 };
                 (media, None)
             }
@@ -292,6 +322,7 @@ async fn prepare(
                 content_type,
                 title,
                 is_live: false,
+                split_audio: false,
             };
             (media, None)
         }
@@ -305,6 +336,7 @@ async fn prepare(
                 content_type,
                 title,
                 is_live: false,
+                split_audio: false,
             };
             (
                 media,
@@ -363,10 +395,18 @@ impl Session {
     async fn load(&mut self) -> Result<()> {
         let transport = cast::ensure_media_receiver(&mut self.cc).await?;
         let m = &self.media;
-        let ms = self
-            .cc
-            .load_media(&transport, &m.url, &m.content_type, &m.title, m.is_live)
-            .await?;
+        let mut media = json!({
+            "contentId": m.url,
+            "contentType": m.content_type,
+            "streamType": if m.is_live { "LIVE" } else { "BUFFERED" },
+            "metadata": { "metadataType": 0, "title": m.title },
+        });
+        if m.split_audio {
+            media["hlsSegmentFormat"] = json!("aac");
+            media["hlsVideoSegmentFormat"] = json!("mpeg2_ts");
+        }
+        let start = if m.is_live { 0.0 } else { self.progress.0 };
+        let ms = self.cc.load_media(&transport, &m.url, media, start).await?;
         info!("Casting {} to {} ({})", m.title, self.opts.tv, m.url);
         self.reload_pending = false;
         self.progress = (ms.current_time, Instant::now());
@@ -473,6 +513,7 @@ impl Session {
         let proxy = self.server.as_ref().and_then(|s| s.state.as_ref());
         if proxy.is_some_and(|p| !p.is_live_recent(OFFLINE_LIMIT_SECS)) {
             let _ = self.stop_tv().await;
+            self.finished = true;
             return Ok(Some("The stream ended".into()));
         }
 
@@ -536,7 +577,8 @@ impl Session {
                     match ms.idle_reason.as_deref() {
                         Some("CANCELLED") => return Ok(Some("Stopped from the TV".into())),
                         Some("FINISHED") if !self.media.is_live => {
-                            return Ok(Some("Finished playing".into()))
+                            self.finished = true;
+                            return Ok(Some("Finished playing".into()));
                         }
                         _ => {}
                     }
@@ -549,8 +591,11 @@ impl Session {
             return Ok(Some(format!("Ended: {problem}")));
         }
         warn!("Recasting: {problem}");
-        // Links the TV loads itself can expire, so look them up again.
-        if self.server.is_none() {
+        // Links can expire, so look them up again. A live proxy does that by itself.
+        if self.server.as_ref().is_none_or(|s| s.state.is_none()) {
+            if let Some(server) = self.server.take() {
+                server.stop().await;
+            }
             (self.media, self.server) = prepare(&self.opts, &self.spec, &self.client).await?;
         }
         self.load().await?;
